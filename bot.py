@@ -13,7 +13,7 @@ Only the Python standard library is used - nothing to install.
 Secrets (set in GitHub -> Settings -> Secrets and variables -> Actions):
   TELEGRAM_BOT_TOKEN   required
   TELEGRAM_CHAT_ID     required
-  OANDA_TOKEN          optional (practice-account API token, used for indices / metals)
+  TWELVE_DATA_KEY      optional (free twelvedata.com API key, backup source for indices / metals)
 
 Command line:
   python bot.py              normal run
@@ -50,7 +50,8 @@ SEND_BULLISH = True          # low swept by some assets, not all
 
 # Each asset lists data sources in order; the first one that works is used.
 #   coinbase = Coinbase spot (USD)         okx   = OKX swap           bybit = Bybit USDT perpetual (blocked on many US servers)
-#   oanda    = OANDA practice API (needs OANDA_TOKEN)                 yahoo    = Yahoo Finance
+#   twelve   = Twelve Data (needs TWELVE_DATA_KEY, free = 800 calls/day, so keep it as a BACKUP only)
+#   yahoo    = Yahoo Finance (NQ=F / ES=F / YM=F futures trade ~23h a day, unlike the cash indices ^NDX etc.)
 SETS = {
     "Set 1": [
         {"name": "BTCUSD", "src": [("coinbase", "BTC-USD"), ("okx", "BTC-USDT-SWAP"), ("bybit", "BTCUSDT")]},
@@ -58,14 +59,14 @@ SETS = {
         {"name": "XRPUSD", "src": [("coinbase", "XRP-USD"), ("okx", "XRP-USDT-SWAP"), ("bybit", "XRPUSDT")]},
     ],
     "Set 2": [
-        {"name": "NDX", "src": [("oanda", "NAS100_USD"), ("yahoo", "^NDX")]},
-        {"name": "SPX", "src": [("oanda", "SPX500_USD"), ("yahoo", "^GSPC")]},
-        {"name": "DJI", "src": [("oanda", "US30_USD"), ("yahoo", "^DJI")]},
+        {"name": "NDX", "src": [("yahoo", "NQ=F"), ("twelve", "NDX"), ("yahoo", "^NDX")]},
+        {"name": "SPX", "src": [("yahoo", "ES=F"), ("twelve", "SPX"), ("yahoo", "^GSPC")]},
+        {"name": "DJI", "src": [("yahoo", "YM=F"), ("twelve", "DJI"), ("yahoo", "^DJI")]},
     ],
     "Set 3": [
-        {"name": "XAUUSD", "src": [("oanda", "XAU_USD"), ("yahoo", "GC=F")]},
-        {"name": "XAGUSD", "src": [("oanda", "XAG_USD"), ("yahoo", "SI=F")]},
-        {"name": "XPTUSD", "src": [("oanda", "XPT_USD"), ("yahoo", "PL=F")]},
+        {"name": "XAUUSD", "src": [("yahoo", "GC=F"), ("twelve", "XAU/USD")]},
+        {"name": "XAGUSD", "src": [("yahoo", "SI=F"), ("twelve", "XAG/USD")]},
+        {"name": "XPTUSD", "src": [("yahoo", "PL=F"), ("twelve", "XPT/USD")]},
     ],
 }
 # ═══════════════════════════════════════════════════════════════════════════════════
@@ -167,18 +168,20 @@ def f_coinbase(prod, tf, n):
     return out
 
 
-def f_oanda(inst, tf, n):
-    token = os.environ.get("OANDA_TOKEN", "").strip()
-    if not token:
-        raise RuntimeError("oanda: no OANDA_TOKEN secret")
-    gran = {1: "M1", 5: "M5", 15: "M15", 30: "M30", 60: "H1", 240: "H4"}[tf]
-    url = f"https://api-fxpractice.oanda.com/v3/instruments/{inst}/candles?granularity={gran}&count={min(n, 5000)}&price=M"
-    d = http_json(url, {"Authorization": "Bearer " + token})
+def f_twelve(sym, tf, n):
+    key = os.environ.get("TWELVE_DATA_KEY", "").strip()
+    if not key:
+        raise RuntimeError("twelve: no TWELVE_DATA_KEY secret")
+    iv = {1: "1min", 5: "5min", 15: "15min", 30: "30min", 60: "1h", 240: "4h"}[tf]
+    url = (f"https://api.twelvedata.com/time_series?symbol={urllib.parse.quote(sym)}&interval={iv}"
+           f"&outputsize={min(n, 5000)}&timezone=UTC")
+    d = http_json(url, {"Authorization": "apikey " + key})
+    if d.get("status") == "error" or "values" not in d:
+        raise RuntimeError(f"twelve: {d.get('message', d)}")
     out = {}
-    for c in d["candles"]:
-        ts = int(datetime.fromisoformat(c["time"][:19] + "+00:00").timestamp() * 1000)
-        m = c["mid"]
-        out[ts] = (float(m["o"]), float(m["h"]), float(m["l"]), float(m["c"]))
+    for v in d["values"]:
+        ts = int(datetime.strptime(v["datetime"][:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp() * 1000)
+        out[ts] = (float(v["open"]), float(v["high"]), float(v["low"]), float(v["close"]))
     return out
 
 
@@ -200,7 +203,7 @@ def f_yahoo(sym, tf, n):
     return out
 
 
-PROVIDERS = {"bybit": f_bybit, "okx": f_okx, "coinbase": f_coinbase, "oanda": f_oanda, "yahoo": f_yahoo}
+PROVIDERS = {"bybit": f_bybit, "okx": f_okx, "coinbase": f_coinbase, "twelve": f_twelve, "yahoo": f_yahoo}
 
 
 def fetch_asset(asset, n_bars):
@@ -444,4 +447,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-bot.py.py
