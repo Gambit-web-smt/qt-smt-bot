@@ -1,4 +1,37 @@
 {
  "errors": {},
- "sent": {}
+ "sent": {
+  "Set 1|Day|bear|Closure|1796857200000": 1796910493364,
+  "Set 1|Day|bear|Hidden|1796878800000": 1796910493364,
+  "Set 1|Day|bear|Hidden|1796900400000": 1796910493364,
+  "Set 1|Day|bull|Closure|1796878800000": 1796910493364,
+  "Set 1|Day|bull|sSMT|1796857200000": 1796910493364,
+  "Set 1|Session|bear|Closure|1796835600000": 1796910493364,
+  "Set 1|Session|bear|Closure|1796841000000": 1796910493364,
+  "Set 1|Session|bear|Closure|1796878800000": 1796910493364,
+  "Set 1|Session|bear|Hidden|1796846400000": 1796910493364,
+  "Set 1|Session|bear|Hidden|1796884200000": 1796910493364,
+  "Set 1|Session|bear|sSMT|1796857200000": 1796910493364,
+  "Set 1|Session|bear|sSMT|1796862600000": 1796910493364,
+  "Set 1|Session|bear|sSMT|1796873400000": 1796910493364,
+  "Set 1|Session|bear|sSMT|1796889600000": 1796910493364,
+  "Set 1|Session|bull|Closure|1796878800000": 1796910493364,
+  "Set 1|Session|bull|Closure|1796884200000": 1796910493364,
+  "Set 1|Session|bull|Closure|1796889600000": 1796910493364,
+  "Set 1|Session|bull|Hidden|1796862600000": 1796910493364,
+  "Set 1|Session|bull|Hidden|1796900400000": 1796910493364,
+  "Set 1|Week|bull|Closure|1796857200000": 1796910493364,
+  "Set 2|Day|bear|Closure|1796857200000": 1796910493364,
+  "Set 2|Day|bull|Hidden|1796857200000": 1796910493364,
+  "Set 2|Session|bear|Closure|1796900400000": 1796910493364,
+  "Set 2|Session|bull|Closure|1796889600000": 1796910493364,
+  "Set 2|Session|bull|Closure|1796905800000": 1796910493364,
+  "Set 2|Session|bull|sSMT|1796857200000": 1796910493364,
+  "Set 3|Day|bull|Closure|1796900400000": 1796910493364,
+  "Set 3|Session|bear|Hidden|1796857200000": 1796910493364,
+  "Set 3|Session|bear|Hidden|1796884200000": 1796910493364,
+  "Set 3|Session|bull|Closure|1796824800000": 1796910493364,
+  "Set 3|Session|bull|Hidden|1796900400000": 1796910493364,
+  "Set 3|Session|bull|sSMT|1796862600000": 1796910493364
+ }
 }
