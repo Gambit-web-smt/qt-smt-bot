@@ -2,6 +2,7 @@
  "errors": {},
  "sent": {
   "Set 1|Day|bear|Closure|1796857200000": 1796910493364,
+  "Set 1|Day|bear|Closure|1797008400000": 1797008417890,
   "Set 1|Day|bear|Hidden|1796878800000": 1796910493364,
   "Set 1|Day|bear|Hidden|1796900400000": 1796910493364,
   "Set 1|Day|bear|sSMT|1796922000000": 1796961065128,
@@ -19,6 +20,7 @@
   "Set 1|Session|bear|Hidden|1796884200000": 1796910493364,
   "Set 1|Session|bear|Hidden|1796916600000": 1796961065128,
   "Set 1|Session|bear|Hidden|1796922000000": 1796961065128,
+  "Set 1|Session|bear|Hidden|1797008400000": 1797008417890,
   "Set 1|Session|bear|sSMT|1796857200000": 1796910493364,
   "Set 1|Session|bear|sSMT|1796862600000": 1796910493364,
   "Set 1|Session|bear|sSMT|1796873400000": 1796910493364,
