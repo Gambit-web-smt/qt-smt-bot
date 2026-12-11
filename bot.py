@@ -33,11 +33,15 @@ from zoneinfo import ZoneInfo
 
 # ═══════════════════════════════ SETTINGS (edit here) ═══════════════════════════════
 TIMEFRAME_MIN = 5            # candle size used for the analysis: 1, 5, 15, 30, 60 or 240
-CYCLES = ["Week", "Day", "Session"]   # any of: Quad, Year, Quarter, Month, Week, Day, Session, Micro
+CYCLES = ["Quad", "Quarter", "Month", "Week", "Day", "Session"]   # any of: Quad, Year, Quarter, Month, Week, Day, Session, Micro
 MIN_BARS_PER_QUARTER = 3     # skip a cycle if one quarter has fewer candles than this
 MONTH_WEEKS_ON_4H = True     # on 4H, the Week cycle uses month weeks 1-4 as Q1-Q4
 QUAD_ANCHOR = 2024           # year that is Q1 of the 4-year cycle
-LOOKBACK_MIN = 45            # only report SMT that formed within the last N minutes
+LOOKBACK_MIN = 180           # only report SMT that formed within the last N minutes
+# Slow cycles are checked on bigger candles so they need little history (cycles not listed use TIMEFRAME_MIN)
+CYCLE_TF = {"Quad": 1440, "Year": 1440, "Quarter": 60, "Month": 60}
+# Slow cycles end rarely, so they get a longer "recent" window than LOOKBACK_MIN (minutes)
+CYCLE_LOOKBACK_MIN = {"Quad": 1440, "Year": 1440, "Quarter": 360, "Month": 180}
 ERROR_NOTICE_HOURS = 6       # how often a "data problem" notice may be sent per asset
 
 ENABLED_SETS = ["Set 1", "Set 2", "Set 3"]
@@ -73,12 +77,19 @@ SETS = {
 
 NY = ZoneInfo("America/New_York")
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
-TF_MS = TIMEFRAME_MIN * 60_000
 CYCLE_SEC = {"Quad": 31536000, "Year": 7889400, "Quarter": 1971000, "Month": 604800,
              "Week": 86400, "Day": 21600, "Session": 5400, "Micro": 1350}
 # how much history each cycle needs (the quarter that ended + the one before it + margin)
 HIST_DAYS = {"Quad": 800, "Year": 200, "Quarter": 60, "Month": 30, "Week": 9, "Day": 2, "Session": 1, "Micro": 1}
 REMAP_4H = MONTH_WEEKS_ON_4H and TIMEFRAME_MIN == 240
+
+
+def tf_name(tf):
+    return "1D" if tf == 1440 else f"{tf // 60}h" if tf >= 60 else f"{tf}m"
+
+
+def cycle_tf(cyc):
+    return CYCLE_TF.get(cyc, TIMEFRAME_MIN)
 
 
 def log(*a):
@@ -105,7 +116,7 @@ def http_json(url, headers=None, data=None, timeout=25):
 def f_bybit(sym, tf, n):
     out, end = {}, None
     while len(out) < n:
-        url = f"https://api.bybit.com/v5/market/kline?category=linear&symbol={sym}&interval={tf}&limit=1000"
+        url = f"https://api.bybit.com/v5/market/kline?category=linear&symbol={sym}&interval={'D' if tf == 1440 else tf}&limit=1000"
         if end:
             url += f"&end={end}"
         d = http_json(url)
@@ -124,7 +135,7 @@ def f_bybit(sym, tf, n):
 
 
 def f_okx(inst, tf, n):
-    bar = {1: "1m", 5: "5m", 15: "15m", 30: "30m", 60: "1H", 240: "4H"}[tf]
+    bar = {1: "1m", 5: "5m", 15: "15m", 30: "30m", 60: "1H", 240: "4H", 1440: "1D"}[tf]
     out, after = {}, None
     for ep, lim in (("candles", 300), ("history-candles", 100)):
         while len(out) < n:
@@ -147,7 +158,7 @@ def f_okx(inst, tf, n):
 
 
 def f_coinbase(prod, tf, n):
-    gran = {1: 60, 5: 300, 15: 900, 60: 3600}.get(tf)
+    gran = {1: 60, 5: 300, 15: 900, 60: 3600, 1440: 86400}.get(tf)
     if not gran:
         raise RuntimeError("coinbase: unsupported timeframe")
     out = {}
@@ -172,7 +183,7 @@ def f_twelve(sym, tf, n):
     key = os.environ.get("TWELVE_DATA_KEY", "").strip()
     if not key:
         raise RuntimeError("twelve: no TWELVE_DATA_KEY secret")
-    iv = {1: "1min", 5: "5min", 15: "15min", 30: "30min", 60: "1h", 240: "4h"}[tf]
+    iv = {1: "1min", 5: "5min", 15: "15min", 30: "30min", 60: "1h", 240: "4h", 1440: "1day"}[tf]
     url = (f"https://api.twelvedata.com/time_series?symbol={urllib.parse.quote(sym)}&interval={iv}"
            f"&outputsize={min(n, 5000)}&timezone=UTC")
     d = http_json(url, {"Authorization": "apikey " + key})
@@ -180,17 +191,25 @@ def f_twelve(sym, tf, n):
         raise RuntimeError(f"twelve: {d.get('message', d)}")
     out = {}
     for v in d["values"]:
-        ts = int(datetime.strptime(v["datetime"][:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp() * 1000)
+        fmt = "%Y-%m-%d %H:%M:%S" if len(v["datetime"]) > 10 else "%Y-%m-%d"
+        ts = int(datetime.strptime(v["datetime"][:19], fmt).replace(tzinfo=timezone.utc).timestamp() * 1000)
         out[ts] = (float(v["open"]), float(v["high"]), float(v["low"]), float(v["close"]))
     return out
 
 
 def f_yahoo(sym, tf, n):
-    iv = {1: "1m", 5: "5m", 15: "15m", 30: "30m", 60: "60m"}.get(tf)
+    iv = {1: "1m", 5: "5m", 15: "15m", 30: "30m", 60: "60m", 1440: "1d"}.get(tf)
     if not iv:
         raise RuntimeError("yahoo: unsupported timeframe")
-    days = min(7 if tf == 1 else 59, int(n * tf / 1440) + 2)
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(sym)}?interval={iv}&range={days}d"
+    q_sym = urllib.parse.quote(sym)
+    if tf == 1440:
+        now = int(time.time())
+        url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{q_sym}?interval=1d"
+               f"&period1={now - (n + 5) * 86400}&period2={now + 86400}")
+    else:
+        cap = 7 if tf == 1 else 59 if tf < 60 else 729
+        days = min(cap, int(n * tf / 1440) + 2)
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{q_sym}?interval={iv}&range={days}d"
     d = http_json(url)
     res = d["chart"]["result"][0]
     q = res["indicators"]["quote"][0]
@@ -206,12 +225,12 @@ def f_yahoo(sym, tf, n):
 PROVIDERS = {"bybit": f_bybit, "okx": f_okx, "coinbase": f_coinbase, "twelve": f_twelve, "yahoo": f_yahoo}
 
 
-def fetch_asset(asset, n_bars):
+def fetch_asset(asset, n_bars, tf):
     """try each source in order; returns (candles, source_name) or (None, last_error)"""
     err = "no source"
     for prov, sym in asset["src"]:
         try:
-            data = PROVIDERS[prov](sym, TIMEFRAME_MIN, n_bars)
+            data = PROVIDERS[prov](sym, tf, n_bars)
             if len(data) >= 20:
                 return data, prov
             err = f"{prov}: only {len(data)} candles"
@@ -287,14 +306,16 @@ def type_ok(t):
     return {"sSMT": SEND_SSMT, "Hidden": SEND_HIDDEN, "Closure": SEND_CLOSURE}[t]
 
 
-def detect_set(set_name, names, data, now_ms, min_event_ms):
+def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
     """returns a list of event dicts for one correlation set"""
     grid = sorted(set().union(*[d.keys() for d in data]))
     events = []
-    for cyc in CYCLES:
+    tf_ms = tf * 60_000
+    for cyc in cycles:
         sec = CYCLE_SEC[cyc] if not (cyc == "Week" and REMAP_4H) else 604800
-        if sec / (TIMEFRAME_MIN * 60) < MIN_BARS_PER_QUARTER:
+        if sec / (tf * 60) < MIN_BARS_PER_QUARTER:
             continue
+        min_event_ms = now_ms - max(lookback, CYCLE_LOOKBACK_MIN.get(cyc, 0)) * 60_000
         label = "Month" if (cyc == "Week" and REMAP_4H) else cyc
         # arrays: [high, low, bodyHigh, bodyLow] x 3 assets
         cur = [[None] * 3 for _ in range(4)]
@@ -314,17 +335,17 @@ def detect_set(set_name, names, data, now_ms, min_event_ms):
                         if type_ok(typ):
                             det = split_names(cur[0], prv[0], True, names) if hW else split_names(cur[2], prv[2], True, names)
                             events.append({"ts": ts, "key": f"{set_name}|{cyc}|bear|{typ}|{ts}",
-                                           "text": f"🔴 Bearish {typ} · {label} {qn} high\n{set_name} ({'/'.join(names)})\n{det}"})
+                                           "text": f"🔴 Bearish {typ} · {label} {qn} high\n{set_name} ({'/'.join(names)}) · {tf_name(tf)} data\n{det}"})
                     if (lW or lB) and SEND_BULLISH:
                         typ = "Closure" if (lW and lB) else "sSMT" if lW else "Hidden"
                         if type_ok(typ):
                             det = split_names(cur[1], prv[1], False, names) if lW else split_names(cur[3], prv[3], False, names)
                             events.append({"ts": ts, "key": f"{set_name}|{cyc}|bull|{typ}|{ts}",
-                                           "text": f"🟢 Bullish {typ} · {label} {qn} low\n{set_name} ({'/'.join(names)})\n{det}"})
+                                           "text": f"🟢 Bullish {typ} · {label} {qn} low\n{set_name} ({'/'.join(names)}) · {tf_name(tf)} data\n{det}"})
                 prv = cur
                 cur = [[None] * 3 for _ in range(4)]
                 last_q = q
-            if ts + TF_MS <= now_ms:          # forming candle only marks the boundary, never feeds the extremes
+            if ts + tf_ms <= now_ms:          # forming candle only marks the boundary, never feeds the extremes
                 for i, d in enumerate(data):
                     c = d.get(ts)
                     if c is None:
@@ -392,33 +413,36 @@ def main():
 
     now_ms = int(time.time() * 1000)
     state = load_state()
-    cycles = [c for c in CYCLES if CYCLE_SEC[c] / (TIMEFRAME_MIN * 60) >= MIN_BARS_PER_QUARTER]
-    if not cycles:
+    groups = {}                                   # candle size -> cycles that use it
+    for c in CYCLES:
+        tf = cycle_tf(c)
+        if CYCLE_SEC[c] / (tf * 60) >= MIN_BARS_PER_QUARTER:
+            groups.setdefault(tf, []).append(c)
+    if not groups:
         log("No cycle fits this timeframe - change TIMEFRAME_MIN or CYCLES")
         return
-    days = max(HIST_DAYS[c] for c in cycles) + 1
-    n_bars = min(int(days * 1440 / TIMEFRAME_MIN), 20000)
-    min_event_ms = now_ms - lookback * 60_000
-    log(f"run {datetime.now(NY):%Y-%m-%d %H:%M} NY | tf {TIMEFRAME_MIN}m | cycles {cycles} | {n_bars} bars/asset")
+    log(f"run {datetime.now(NY):%Y-%m-%d %H:%M} NY | " + " | ".join(f"{tf_name(t)}: {cs}" for t, cs in groups.items()))
 
     new_events = []
     errors = []
-    for set_name in ENABLED_SETS:
-        assets = SETS[set_name]
-        data, ok = [], True
-        for a in assets:
-            d, src = fetch_asset(a, n_bars)
-            if d is None:
-                ok = False
-                errors.append((f"{set_name}:{a['name']}", f"{a['name']} ({set_name}): {src}"))
-            else:
-                log(f"   {set_name} {a['name']:<10} {len(d):>5} candles via {src}")
-                data.append(d)
-        if not ok:
-            log(f"   {set_name} skipped (missing data)")
-            continue
-        evs = detect_set(set_name, [a["name"] for a in assets], data, now_ms, min_event_ms)
-        new_events += evs
+    for tf, cycles in groups.items():
+        days = max(HIST_DAYS[c] for c in cycles) + 1
+        n_bars = min(int(days * 1440 / tf), 20000)
+        for set_name in ENABLED_SETS:
+            assets = SETS[set_name]
+            data, ok = [], True
+            for a in assets:
+                d, src = fetch_asset(a, n_bars, tf)
+                if d is None:
+                    ok = False
+                    errors.append((f"{set_name}:{a['name']}:{tf}", f"{a['name']} ({set_name}, {tf_name(tf)}): {src}"))
+                else:
+                    log(f"   {tf_name(tf):>3} {set_name} {a['name']:<10} {len(d):>5} candles via {src}")
+                    data.append(d)
+            if not ok:
+                log(f"   {set_name} ({tf_name(tf)}) skipped (missing data)")
+                continue
+            new_events += detect_set(set_name, [a["name"] for a in assets], data, now_ms, lookback, tf, cycles)
 
     # unsent events only, oldest first
     fresh = sorted([e for e in new_events if e["key"] not in state["sent"]], key=lambda e: e["ts"])
@@ -426,13 +450,25 @@ def main():
 
     if fresh:
         stamp = datetime.fromtimestamp(now_ms / 1000, tz=NY).strftime("%Y-%m-%d %H:%M")
-        text = "\n\n".join(e["text"] for e in fresh) + f"\n\nTF {TIMEFRAME_MIN}m · {stamp} NY"
-        if send_telegram(text[:4000], dry):
-            if not dry:
-                for e in fresh:
-                    state["sent"][e["key"]] = now_ms
-        else:
-            log("send failed - events stay unsent and will be retried next run")
+        # Telegram allows ~4096 characters per message: split into several messages instead of cutting events off
+        chunks, cur_ev, cur_len = [], [], 0
+        for e in fresh:
+            if cur_ev and cur_len + len(e["text"]) + 2 > 3500:
+                chunks.append(cur_ev)
+                cur_ev, cur_len = [], 0
+            cur_ev.append(e)
+            cur_len += len(e["text"]) + 2
+        if cur_ev:
+            chunks.append(cur_ev)
+        for part in chunks:
+            text = "\n\n".join(e["text"] for e in part) + f"\n\n{stamp} NY"
+            if send_telegram(text, dry):
+                if not dry:
+                    for e in part:
+                        state["sent"][e["key"]] = now_ms
+            else:
+                log("send failed - these events stay unsent and will be retried next run")
+                break
 
     # throttled data-problem notices
     for key, msg in errors:
