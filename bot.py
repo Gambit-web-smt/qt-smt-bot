@@ -241,8 +241,8 @@ def f_hyperliquid(sym, tf, n):
     iv = {1: "1m", 5: "5m", 15: "15m"}[tf]
     now = int(time.time() * 1000)
     rows = http_json("https://api.hyperliquid.xyz/info", {"Content-Type": "application/json"},
-                     json.dumps({"type": "candleSnapshot", "req": {"coin": sym, "interval": iv,
-                                 "startTime": now - min(n, 5000) * tf * 60_000, "endTime": now}}).encode())
+                     {"type": "candleSnapshot", "req": {"coin": sym, "interval": iv,
+                      "startTime": now - min(n, 5000) * tf * 60_000, "endTime": now}})
     return {int(r["t"]): (float(r["o"]), float(r["h"]), float(r["l"]), float(r["c"]))
             for r in rows if market_open(int(r["t"]))}
 
