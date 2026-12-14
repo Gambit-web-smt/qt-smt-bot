@@ -4,8 +4,8 @@ QT SMT · Telegram bot  (free GitHub Actions edition)
 
 Every run it:
   1. downloads recent candles for 3 sets x 3 correlated assets
-  2. finds every Quarterly-Theory quarter that just ended (Week / Day / Session ...)
-  3. checks for SMT (sSMT / Hidden / Closure) against the quarter before it
+  2. re-checks the running quarter of each cycle on every closed candle
+  3. reports live SMT (bearish above / bullish below the True Open)
   4. sends NEW ones to Telegram (already-sent ones are remembered in state.json)
 
 Only the Python standard library is used - nothing to install.
@@ -43,6 +43,13 @@ CYCLE_TF = {"Quad": 1440, "Year": 1440, "Quarter": 60, "Month": 60}
 # Slow cycles end rarely, so they get a longer "recent" window than LOOKBACK_MIN (minutes)
 CYCLE_LOOKBACK_MIN = {"Quad": 1440, "Year": 1440, "Quarter": 360, "Month": 180}
 ERROR_NOTICE_HOURS = 6       # how often a "data problem" notice may be sent per asset
+
+SEND_TCISD = False           # TCISD after an SMT
+SEND_REMOVED = False         # tell me when a sent SMT / TCISD disappears from the chart
+TCISD_LEVEL = "sequence"     # "sequence" = open of the first candle of the run, "candle" = open of the last one
+TCISD_BARS = 10              # candles after the swing in which a close must confirm
+INVALIDATE_BY_CLOSE = True   # False = a wick beyond the SMT extreme invalidates it
+MAX_ACTIVE_SMT = 6           # per cycle, same as the indicator
 
 ENABLED_SETS = ["Set 1", "Set 2", "Set 3"]
 
@@ -306,55 +313,168 @@ def type_ok(t):
     return {"sSMT": SEND_SSMT, "Hidden": SEND_HIDDEN, "Closure": SEND_CLOSURE}[t]
 
 
+def tcisd_level(bars, sw, bull):
+    """open of the opposing-candle run that delivered price into the swing (None if there is none)"""
+    def opp(i):
+        o, _, _, c = bars[i]
+        return c < o if bull else c > o
+    e = next((i for i in range(sw, max(-1, sw - 5), -1) if opp(i)), None)
+    if e is None:
+        return None
+    s = e
+    while s > 0 and opp(s - 1):
+        s -= 1
+    return bars[s if TCISD_LEVEL == "sequence" else e][0]
+
+
 def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
-    """returns a list of event dicts for one correlation set"""
+    """
+    Live version, same rules as the indicator: re-checked on every CLOSED candle.
+    The first asset of the set plays the role of the chart symbol (True Open, swing, invalidation, TCISD).
+    """
     grid = sorted(set().union(*[d.keys() for d in data]))
-    events = []
     tf_ms = tf * 60_000
+    # never judge a candle that one of the three feeds has not delivered yet (avoids false SMT)
+    last_ts = min(max(d) for d in data)
+    events = []
     for cyc in cycles:
         sec = CYCLE_SEC[cyc] if not (cyc == "Week" and REMAP_4H) else 604800
         if sec / (tf * 60) < MIN_BARS_PER_QUARTER:
             continue
         min_event_ms = now_ms - max(lookback, CYCLE_LOOKBACK_MIN.get(cyc, 0)) * 60_000
         label = "Month" if (cyc == "Week" and REMAP_4H) else cyc
-        # arrays: [high, low, bodyHigh, bodyLow] x 3 assets
-        cur = [[None] * 3 for _ in range(4)]
+        head = f"{set_name} ({'/'.join(names)}) · {tf_name(tf)} data"
+
+        def emit(ts, key, text, parent=None):
+            if ts + tf_ms >= min_event_ms:
+                when = datetime.fromtimestamp((ts + tf_ms) / 1000, tz=NY).strftime("%m-%d %H:%M")
+                events.append({"ts": ts, "key": key, "parent": parent,
+                               "text": f"{text}\n{head}\nCandle closed {when} NY"})
+
+        def cancel(ts, key, what, why):
+            emit(ts, key + "|cancel", f"❌ Removed: {what}\n{why}", parent=key)
+
+        def drop(ts, e, why, whole_smt=True):
+            if e["tc_key"]:
+                cancel(ts, e["tc_key"], f"{e['name']} TCISD", why)
+            if whole_smt and e["sent"]:
+                cancel(ts, e["key"], e["name"] + " SMT", why)
+            if e in entries:
+                entries.remove(e)
+
+        def check_tcisd(ts, e, i):
+            """confirm on a close through the level, within TCISD_BARS of the swing"""
+            if e["level"] is None:
+                return
+            c = bars[i][3]
+            if i - e["sw"] > TCISD_BARS:
+                e["level"] = None
+            elif (c > e["level"]) if e["bull"] else (c < e["level"]):
+                if SEND_TCISD and e["sent"]:
+                    e["tc_key"] = f"{e['key']}|tc|{e['sw_ts']}"
+                    icon = "🟩" if e["bull"] else "🟥"
+                    emit(ts, e["tc_key"], f"{icon} {e['name']} TCISD confirmed\n{names[0]} closed through {e['level']:g}")
+                e["level"] = None
+
+        cur = [[None] * 3 for _ in range(4)]     # [high, low, bodyHigh, bodyLow] x 3 assets
         prv = [[None] * 3 for _ in range(4)]
-        last_q = None
+        bars, entries = [], []                   # reference-asset candles, live + past SMTs
+        live = {"bear": None, "bull": None}
+        count = {"bear": 0, "bull": 0}
+        last_q, q_start, true_open, need_to = None, None, None, False
+        chi = clo = None                         # (price, bar index, ts) of the quarter's extremes
+
         for ts in grid:
+            if ts > last_ts or ts + tf_ms > now_ms:
+                break
             q = quarter_index(ts, cyc)
-            if last_q is None:
-                last_q = q
-            elif q != last_q:
-                if ts >= min_event_ms:
-                    qn = f"Q{last_q + 1}"
-                    hW, hB = divergence(cur[0], prv[0], True), divergence(cur[2], prv[2], True)
-                    lW, lB = divergence(cur[1], prv[1], False), divergence(cur[3], prv[3], False)
-                    if (hW or hB) and SEND_BEARISH:
-                        typ = "Closure" if (hW and hB) else "sSMT" if hW else "Hidden"
-                        if type_ok(typ):
-                            det = split_names(cur[0], prv[0], True, names) if hW else split_names(cur[2], prv[2], True, names)
-                            events.append({"ts": ts, "key": f"{set_name}|{cyc}|bear|{typ}|{ts}",
-                                           "text": f"🔴 Bearish {typ} · {label} {qn} high\n{set_name} ({'/'.join(names)}) · {tf_name(tf)} data\n{det}"})
-                    if (lW or lB) and SEND_BULLISH:
-                        typ = "Closure" if (lW and lB) else "sSMT" if lW else "Hidden"
-                        if type_ok(typ):
-                            det = split_names(cur[1], prv[1], False, names) if lW else split_names(cur[3], prv[3], False, names)
-                            events.append({"ts": ts, "key": f"{set_name}|{cyc}|bull|{typ}|{ts}",
-                                           "text": f"🟢 Bullish {typ} · {label} {qn} low\n{set_name} ({'/'.join(names)}) · {tf_name(tf)} data\n{det}"})
-                prv = cur
-                cur = [[None] * 3 for _ in range(4)]
-                last_q = q
-            if ts + tf_ms <= now_ms:          # forming candle only marks the boundary, never feeds the extremes
-                for i, d in enumerate(data):
-                    c = d.get(ts)
-                    if c is None:
-                        continue
-                    o, h, l, cl = c
-                    upd(cur[0], i, h, True)
-                    upd(cur[1], i, l, False)
-                    upd(cur[2], i, max(o, cl), True)
-                    upd(cur[3], i, min(o, cl), False)
+            if q != last_q:
+                if last_q is not None:
+                    prv, cur = cur, [[None] * 3 for _ in range(4)]
+                    live = {"bear": None, "bull": None}
+                    count = {"bear": 0, "bull": 0}
+                    chi = clo = None
+                    if q == 0:
+                        true_open, need_to = None, False
+                    elif q == 1:
+                        need_to = True
+                last_q, q_start = q, ts
+
+            ref = data[0].get(ts)
+            i = None
+            if ref:
+                bars.append(ref)
+                i = len(bars) - 1
+                o, h, l, c = ref
+                if need_to:
+                    true_open, need_to = o, False
+                # 1) invalidation, 2) pending TCISD
+                for e in list(entries):
+                    if e["bull"]:
+                        broken = (c if INVALIDATE_BY_CLOSE else l) < e["lv"]
+                    else:
+                        broken = (c if INVALIDATE_BY_CLOSE else h) > e["lv"]
+                    if broken and e is not live["bull" if e["bull"] else "bear"]:   # the live one just moves
+                        drop(ts, e, f"{names[0]} broke the SMT extreme {e['lv']:g}")
+                    else:
+                        check_tcisd(ts, e, i)
+                if chi is None or h > chi[0]:
+                    chi = (h, i, ts)
+                if clo is None or l < clo[0]:
+                    clo = (l, i, ts)
+
+            for a, d in enumerate(data):
+                k = d.get(ts)
+                if k is None:
+                    continue
+                o, h, l, c = k
+                upd(cur[0], a, h, True)
+                upd(cur[1], a, l, False)
+                upd(cur[2], a, max(o, c), True)
+                upd(cur[3], a, min(o, c), False)
+
+            # 3) live SMT: bearish only ABOVE the True Open, bullish only BELOW it
+            for side, bull, ext in (("bear", False, chi), ("bull", True, clo)):
+                if i is None or ext is None:
+                    continue
+                wick, body = (1, 3) if bull else (0, 2)
+                hw = divergence(cur[wick], prv[wick], not bull)
+                hb = divergence(cur[body], prv[body], not bull)
+                ok = ((hw or hb) and true_open is not None
+                      and (ext[0] < true_open if bull else ext[0] > true_open)
+                      and (SEND_BULLISH if bull else SEND_BEARISH))
+                e = live[side]
+                if not ok:
+                    if e:
+                        drop(ts, e, "Divergence is no longer valid")
+                        live[side] = None
+                    continue
+                typ = "Closure" if (hw and hb) else "sSMT" if hw else "Hidden"
+                moved = e is None or e["lv"] != ext[0]
+                if e is None:
+                    count[side] += 1
+                    e = {"bull": bull, "sent": False, "tc_key": None,
+                         "key": f"{set_name}|{cyc}|{side}|{q_start}|{count[side]}"}
+                elif moved:
+                    drop(ts, e, "SMT moved to a new extreme", whole_smt=False)
+                if moved:
+                    e.update(lv=ext[0], sw=ext[1], sw_ts=ext[2], tc_key=None,
+                             level=tcisd_level(bars, ext[1], bull))
+                    entries.append(e)
+                    del entries[:-MAX_ACTIVE_SMT]
+                    live[side] = e
+                if not e["sent"] and type_ok(typ):
+                    e["sent"] = True
+                    e["name"] = f"{'Bullish' if bull else 'Bearish'} {label} Q{q + 1}"
+                    which = wick if hw else body
+                    emit(ts, e["key"],
+                         f"{'🟢 Bullish' if bull else '🔴 Bearish'} {typ} · {label} Q{q + 1} {'low' if bull else 'high'} (live)\n"
+                         f"{split_names(cur[which], prv[which], not bull, names)}\n"
+                         f"{names[0]} {'below' if bull else 'above'} True Open {true_open:g}")
+                # the swing candle itself never confirms; later candles do
+                if moved and i > e["sw"]:
+                    for j in range(e["sw"] + 1, i + 1):
+                        check_tcisd(ts, e, j)
     return events
 
 
@@ -371,7 +491,7 @@ def load_state():
 
 
 def save_state(s, now_ms):
-    s["sent"] = {k: v for k, v in s["sent"].items() if v > now_ms - 3 * 86400_000}
+    s["sent"] = {k: v for k, v in s["sent"].items() if v > now_ms - 45 * 86400_000}
     with open(STATE_FILE, "w") as f:
         json.dump(s, f, indent=1, sort_keys=True)
 
@@ -446,6 +566,8 @@ def main():
 
     # unsent events only, oldest first
     fresh = sorted([e for e in new_events if e["key"] not in state["sent"]], key=lambda e: e["ts"])
+    # SMT appearances only: no TCISD, no removal notices (an SMT that vanished before this run is still reported)
+    fresh = [e for e in fresh if e["parent"] is None]
     log(f"events in window: {len(new_events)} | new: {len(fresh)}")
 
     if fresh:
