@@ -69,15 +69,16 @@ SETS = {
         {"name": "ETHUSD", "src": [("coinbase", "ETH-USD"), ("okx", "ETH-USDT-SWAP"), ("bybit", "ETHUSDT")]},
         {"name": "XRPUSD", "src": [("coinbase", "XRP-USD"), ("okx", "XRP-USDT-SWAP"), ("bybit", "XRPUSDT")]},
     ],
+    # "fast" = near real-time perpetuals, used on small candles (Week / Day / Session)
+    # "src"  = long history, used by Month / Quarter / Quad and as backup if "fast" fails
     "Set 2": [
-        {"name": "NDX", "src": [("yahoo", "NQ=F"), ("twelve", "NDX"), ("yahoo", "^NDX")]},
-        {"name": "SPX", "src": [("yahoo", "ES=F"), ("twelve", "SPX"), ("yahoo", "^GSPC")]},
-        {"name": "DJI", "src": [("yahoo", "YM=F"), ("twelve", "DJI"), ("yahoo", "^DJI")]},
+        {"name": "NDX", "fast": [("hyperliquid", "xyz:XYZ100")], "src": [("yahoo", "NQ=F"), ("yahoo", "^NDX")]},
+        {"name": "SPX", "fast": [("hyperliquid", "xyz:SP500")], "src": [("yahoo", "ES=F"), ("yahoo", "^GSPC")]},
+        {"name": "DJI", "fast": [("mexc", "US30_USDT")], "src": [("yahoo", "YM=F"), ("yahoo", "^DJI")]},
     ],
     "Set 3": [
-        {"name": "XAUUSD", "src": [("yahoo", "GC=F"), ("twelve", "XAU/USD")]},
-        {"name": "XAGUSD", "src": [("yahoo", "SI=F"), ("twelve", "XAG/USD")]},
-        {"name": "XPTUSD", "src": [("yahoo", "PL=F"), ("twelve", "XPT/USD")]},
+        {"name": "XAUUSD", "fast": [("hyperliquid", "xyz:GOLD")], "src": [("yahoo", "GC=F"), ("twelve", "XAU/USD")]},
+        {"name": "XAGUSD", "fast": [("hyperliquid", "xyz:SILVER")], "src": [("yahoo", "SI=F"), ("twelve", "XAG/USD")]},
     ],
 }
 # ═══════════════════════════════════════════════════════════════════════════════════
@@ -229,13 +230,52 @@ def f_yahoo(sym, tf, n):
     return out
 
 
-PROVIDERS = {"bybit": f_bybit, "okx": f_okx, "coinbase": f_coinbase, "twelve": f_twelve, "yahoo": f_yahoo}
+def market_open(ts_ms):
+    """perpetuals trade 24/7: drop the hours the real market is closed, so quarters match the chart"""
+    t = datetime.fromtimestamp(ts_ms / 1000, tz=NY)
+    wd, h = t.weekday(), t.hour                      # Monday = 0
+    return not (h == 17 or wd == 5 or (wd == 4 and h >= 17) or (wd == 6 and h < 18))
+
+
+def f_hyperliquid(sym, tf, n):
+    iv = {1: "1m", 5: "5m", 15: "15m"}[tf]
+    now = int(time.time() * 1000)
+    rows = http_json("https://api.hyperliquid.xyz/info", {"Content-Type": "application/json"},
+                     json.dumps({"type": "candleSnapshot", "req": {"coin": sym, "interval": iv,
+                                 "startTime": now - min(n, 5000) * tf * 60_000, "endTime": now}}).encode())
+    return {int(r["t"]): (float(r["o"]), float(r["h"]), float(r["l"]), float(r["c"]))
+            for r in rows if market_open(int(r["t"]))}
+
+
+def f_mexc(sym, tf, n):
+    iv = {1: "Min1", 5: "Min5", 15: "Min15"}[tf]
+    end = int(time.time())
+    first = end - n * tf * 60
+    out = {}
+    while end > first:
+        start = max(first, end - 1900 * tf * 60)
+        d = http_json(f"https://contract.mexc.com/api/v1/contract/kline/{sym}?interval={iv}&start={start}&end={end}")
+        if not d.get("success"):
+            raise RuntimeError(f"mexc: {d.get('message', d.get('code'))}")
+        k = d["data"]
+        if not k.get("time"):
+            break
+        for t, o, h, l, c in zip(k["time"], k["open"], k["high"], k["low"], k["close"]):
+            if market_open(int(t) * 1000):
+                out[int(t) * 1000] = (float(o), float(h), float(l), float(c))
+        end = start - 1
+        time.sleep(0.15)
+    return out
+
+
+PROVIDERS = {"hyperliquid": f_hyperliquid, "mexc": f_mexc, "bybit": f_bybit, "okx": f_okx, "coinbase": f_coinbase, "twelve": f_twelve, "yahoo": f_yahoo}
 
 
 def fetch_asset(asset, n_bars, tf):
     """try each source in order; returns (candles, source_name) or (None, last_error)"""
     err = "no source"
-    for prov, sym in asset["src"]:
+    fast = asset.get("fast", []) if tf <= 15 else []
+    for prov, sym in fast + asset["src"]:
         try:
             data = PROVIDERS[prov](sym, tf, n_bars)
             if len(data) >= 20:
@@ -300,7 +340,7 @@ def divergence(cur, prev, is_high):
             return False
         if (a > b) if is_high else (a < b):
             n += 1
-    return 1 <= n <= 2
+    return 1 <= n < len(cur)          # at least one swept, at least one held
 
 
 def split_names(cur, prev, is_high, names):
@@ -376,8 +416,8 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
                     emit(ts, e["tc_key"], f"{icon} {e['name']} SMT + TCISD confirmed (live)\n{e['info']}\n{names[0]} closed through {e['level']:g}")
                 e["level"] = None
 
-        cur = [[None] * 3 for _ in range(4)]     # [high, low, bodyHigh, bodyLow] x 3 assets
-        prv = [[None] * 3 for _ in range(4)]
+        cur = [[None] * len(data) for _ in range(4)]     # [high, low, bodyHigh, bodyLow] per asset
+        prv = [[None] * len(data) for _ in range(4)]
         bars, entries = [], []                   # reference-asset candles, live + past SMTs
         live = {"bear": None, "bull": None}
         count = {"bear": 0, "bull": 0}
@@ -390,7 +430,7 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
             q = quarter_index(ts, cyc)
             if q != last_q:
                 if last_q is not None:
-                    prv, cur = cur, [[None] * 3 for _ in range(4)]
+                    prv, cur = cur, [[None] * len(data) for _ in range(4)]
                     live = {"bear": None, "bull": None}
                     count = {"bear": 0, "bull": 0}
                     chi = clo = None
