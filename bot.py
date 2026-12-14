@@ -44,7 +44,7 @@ CYCLE_TF = {"Quad": 1440, "Year": 1440, "Quarter": 60, "Month": 60}
 CYCLE_LOOKBACK_MIN = {"Quad": 1440, "Year": 1440, "Quarter": 360, "Month": 180}
 ERROR_NOTICE_HOURS = 6       # how often a "data problem" notice may be sent per asset
 
-SEND_TCISD = False           # TCISD after an SMT
+SEND_TCISD = True            # the only alert: TCISD confirmed after a valid SMT
 SEND_REMOVED = False         # tell me when a sent SMT / TCISD disappears from the chart
 TCISD_LEVEL = "sequence"     # "sequence" = open of the first candle of the run, "candle" = open of the last one
 TCISD_BARS = 10              # candles after the swing in which a close must confirm
@@ -373,7 +373,7 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
                 if SEND_TCISD and e["sent"]:
                     e["tc_key"] = f"{e['key']}|tc|{e['sw_ts']}"
                     icon = "🟩" if e["bull"] else "🟥"
-                    emit(ts, e["tc_key"], f"{icon} {e['name']} TCISD confirmed\n{names[0]} closed through {e['level']:g}")
+                    emit(ts, e["tc_key"], f"{icon} {e['name']} SMT + TCISD confirmed (live)\n{e['info']}\n{names[0]} closed through {e['level']:g}")
                 e["level"] = None
 
         cur = [[None] * 3 for _ in range(4)]     # [high, low, bodyHigh, bodyLow] x 3 assets
@@ -467,6 +467,8 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
                     e["sent"] = True
                     e["name"] = f"{'Bullish' if bull else 'Bearish'} {label} Q{q + 1}"
                     which = wick if hw else body
+                    e["info"] = (f"{typ}\n{split_names(cur[which], prv[which], not bull, names)}\n"
+                                 f"{names[0]} {'below' if bull else 'above'} True Open {true_open:g}")
                     emit(ts, e["key"],
                          f"{'🟢 Bullish' if bull else '🔴 Bearish'} {typ} · {label} Q{q + 1} {'low' if bull else 'high'} (live)\n"
                          f"{split_names(cur[which], prv[which], not bull, names)}\n"
@@ -566,8 +568,9 @@ def main():
 
     # unsent events only, oldest first
     fresh = sorted([e for e in new_events if e["key"] not in state["sent"]], key=lambda e: e["ts"])
-    # SMT appearances only: no TCISD, no removal notices (an SMT that vanished before this run is still reported)
-    fresh = [e for e in fresh if e["parent"] is None]
+    # alert only on TCISD confirmation; skip one whose SMT died on that very candle
+    died = {(e["parent"], e["ts"]) for e in fresh if e["parent"]}
+    fresh = [e for e in fresh if e["parent"] is None and "|tc|" in e["key"] and (e["key"], e["ts"]) not in died]
     log(f"events in window: {len(new_events)} | new: {len(fresh)}")
 
     if fresh:
