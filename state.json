@@ -29,7 +29,6 @@
   "Set 1|Session|bear|sSMT|1797046200000": 1797046214046,
   "Set 1|Session|bear|sSMT|1797181200000": 1797181223355,
   "Set 1|Session|bear|sSMT|1797192000000": 1797192018482,
-  "Set 1|Session|bull|Closure|1796954400000": 1796955692581,
   "Set 1|Session|bull|Closure|1796970600000": 1796974339138,
   "Set 1|Session|bull|Closure|1797019200000": 1797019219162,
   "Set 1|Session|bull|Closure|1797062400000": 1797062424588,
@@ -68,7 +67,6 @@
   "Set 3|Session|bear|sSMT|1796970600000": 1796974339138,
   "Set 3|Session|bull|Closure|1796965200000": 1796974339138,
   "Set 3|Session|bull|Closure|1797024600000": 1797025212070,
-  "Set 3|Session|bull|Hidden|1796911200000": 1796961065128,
-  "Set 3|Session|bull|sSMT|1796954400000": 1796955692581
+  "Set 3|Session|bull|Hidden|1796911200000": 1796961065128
  }
 }
