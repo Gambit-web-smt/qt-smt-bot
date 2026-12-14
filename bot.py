@@ -33,13 +33,15 @@ from zoneinfo import ZoneInfo
 
 # ═══════════════════════════════ SETTINGS (edit here) ═══════════════════════════════
 TIMEFRAME_MIN = 5            # candle size used for the analysis: 1, 5, 15, 30, 60 or 240
-CYCLES = ["Quad", "Quarter", "Month", "Week", "Day", "Session"]   # any of: Quad, Year, Quarter, Month, Week, Day, Session, Micro
+CYCLES = [“Year”, "Quad", "Quarter", "Month", "Week", "Day", "Session"]   # any of: Quad, Year, Quarter, Month, Week, Day, Session, Micro
 MIN_BARS_PER_QUARTER = 3     # skip a cycle if one quarter has fewer candles than this
 MONTH_WEEKS_ON_4H = True     # on 4H, the Week cycle uses month weeks 1-4 as Q1-Q4
 QUAD_ANCHOR = 2024           # year that is Q1 of the 4-year cycle
 LOOKBACK_MIN = 180           # only report SMT that formed within the last N minutes
 # Slow cycles are checked on bigger candles so they need little history (cycles not listed use TIMEFRAME_MIN)
-CYCLE_TF = {"Quad": 1440, "Year": 1440, "Quarter": 60, "Month": 60}
+CYCLE_TF = {"Quad": 43200, "Year": 10080, "Quarter": 1440, "Month": 240, "Week": 60, "Day": 15, "Session": 5}
+# ^ candle size (minutes) each cycle is judged on, also where TCISD must close:
+#   Session 5m, Day 15m, Week 1H, Month 4H, Quarter 1D, Year 1W, Quad 1M
 # Slow cycles end rarely, so they get a longer "recent" window than LOOKBACK_MIN (minutes)
 CYCLE_LOOKBACK_MIN = {"Quad": 1440, "Year": 1440, "Quarter": 360, "Month": 180}
 ERROR_NOTICE_HOURS = 6       # how often a "data problem" notice may be sent per asset
@@ -93,11 +95,68 @@ REMAP_4H = MONTH_WEEKS_ON_4H and TIMEFRAME_MIN == 240
 
 
 def tf_name(tf):
-    return "1D" if tf == 1440 else f"{tf // 60}h" if tf >= 60 else f"{tf}m"
+    return {1440: "1D", 10080: "1W", 43200: "1M"}.get(tf) or (f"{tf // 60}h" if tf >= 60 else f"{tf}m")
 
 
 def cycle_tf(cyc):
     return CYCLE_TF.get(cyc, TIMEFRAME_MIN)
+
+
+# 4H / 1W / 1M candles are built from smaller ones: (base candle, kind, base candles per bar)
+AGG = {240: (60, "4h", 4), 10080: (1440, "week", 7), 43200: (1440, "month", 31)}
+CRYPTO_SRC = ("coinbase", "okx", "bybit")     # these days / 4H slots follow UTC (like the Bybit chart), the rest follow 18:00 NY
+
+
+def nominal(y, m, d):
+    """start of the trading day that carries calendar date y-m-d (18:00 NY the evening before)"""
+    return int(datetime(y, m, d, tzinfo=NY).timestamp() * 1000) - 21_600_000
+
+
+def bar_end(ts, tf):
+    """exact end of a candle (weeks and months are not a fixed length)"""
+    if tf == 43200:
+        sh = datetime.fromtimestamp(ts / 1000 + 21600, tz=NY)
+        y, m = (sh.year + 1, 1) if sh.month == 12 else (sh.year, sh.month + 1)
+        return nominal(y, m, 1)
+    if tf == 10080:
+        d = datetime.fromtimestamp(ts / 1000 + 21600, tz=NY).date() + timedelta(days=7)
+        return nominal(d.year, d.month, d.day)
+    return ts + tf * 60_000
+
+
+def aggregate(data, kind, utc):
+    groups = {}
+    for ts in sorted(data):
+        if utc:
+            t = datetime.fromtimestamp(ts / 1000, tz=timezone.utc)
+            day, slot = t.date(), t.hour // 4
+        else:
+            t = datetime.fromtimestamp(ts / 1000, tz=NY)
+            day = datetime.fromtimestamp(ts / 1000 + 21600, tz=NY).date()
+            slot = ((t.hour * 60 + t.minute + 360) % 1440) // 240
+        key = (day, slot) if kind == "4h" else day.isocalendar()[:2] if kind == "week" else (day.year, day.month)
+        groups.setdefault(key, []).append(ts)
+    out = {}
+    for key, tss in groups.items():
+        rows = [data[t] for t in tss]
+        if kind == "week":
+            mon = datetime.fromisocalendar(key[0], key[1], 1)
+            start = nominal(mon.year, mon.month, mon.day)
+        elif kind == "month":
+            start = nominal(key[0], key[1], 1)
+        else:
+            start = tss[0]
+        out[start] = (rows[0][0], max(r[1] for r in rows), min(r[2] for r in rows), rows[-1][3])
+    return out
+
+
+def base_need(tf, cycles):
+    """(candle size to download, how many of them) for the cycles judged on candle size tf"""
+    days = max(HIST_DAYS[c] for c in cycles) + 1
+    n_bars = min(int(days * 1440 / tf) + 2, 20000)
+    if tf in AGG:
+        return AGG[tf][0], n_bars * AGG[tf][2]
+    return tf, n_bars
 
 
 def log(*a):
@@ -373,7 +432,6 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
     The first asset of the set plays the role of the chart symbol (True Open, swing, invalidation, TCISD).
     """
     grid = sorted(set().union(*[d.keys() for d in data]))
-    tf_ms = tf * 60_000
     # never judge a candle that one of the three feeds has not delivered yet (avoids false SMT)
     last_ts = min(max(d) for d in data)
     events = []
@@ -386,8 +444,8 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
         head = f"{set_name} ({'/'.join(names)}) · {tf_name(tf)} data"
 
         def emit(ts, key, text, parent=None):
-            if ts + tf_ms >= min_event_ms:
-                when = datetime.fromtimestamp((ts + tf_ms) / 1000, tz=NY).strftime("%m-%d %H:%M")
+            if bar_end(ts, tf) >= min_event_ms:
+                when = datetime.fromtimestamp(bar_end(ts, tf) / 1000, tz=NY).strftime("%m-%d %H:%M")
                 events.append({"ts": ts, "key": key, "parent": parent,
                                "text": f"{text}\n{head}\nCandle closed {when} NY"})
 
@@ -425,7 +483,7 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
         chi = clo = None                         # (price, bar index, ts) of the quarter's extremes
 
         for ts in grid:
-            if ts > last_ts or ts + tf_ms > now_ms:
+            if ts > last_ts or bar_end(ts, tf) > now_ms:
                 break
             q = quarter_index(ts, cyc)
             if q != last_q:
@@ -587,24 +645,34 @@ def main():
 
     new_events = []
     errors = []
+    need = {}                                     # base candle size -> how many candles to download
     for tf, cycles in groups.items():
-        days = max(HIST_DAYS[c] for c in cycles) + 1
-        n_bars = min(int(days * 1440 / tf), 20000)
+        base, n = base_need(tf, cycles)
+        need[base] = max(need.get(base, 0), n)
+    raw = {}
+    for set_name in ENABLED_SETS:
+        for a in SETS[set_name]:
+            for base, n in need.items():
+                d, src = fetch_asset(a, n, base)
+                raw[(set_name, a["name"], base)] = (d, src)
+                if d is None:
+                    errors.append((f"{set_name}:{a['name']}:{base}", f"{a['name']} ({set_name}, {tf_name(base)}): {src}"))
+                else:
+                    log(f"   {tf_name(base):>3} {set_name} {a['name']:<10} {len(d):>5} candles via {src}")
+    for tf, cycles in groups.items():
+        base, _ = base_need(tf, cycles)
         for set_name in ENABLED_SETS:
             assets = SETS[set_name]
-            data, ok = [], True
+            data = []
             for a in assets:
-                d, src = fetch_asset(a, n_bars, tf)
+                d, src = raw[(set_name, a["name"], base)]
                 if d is None:
-                    ok = False
-                    errors.append((f"{set_name}:{a['name']}:{tf}", f"{a['name']} ({set_name}, {tf_name(tf)}): {src}"))
-                else:
-                    log(f"   {tf_name(tf):>3} {set_name} {a['name']:<10} {len(d):>5} candles via {src}")
-                    data.append(d)
-            if not ok:
-                log(f"   {set_name} ({tf_name(tf)}) skipped (missing data)")
+                    break
+                data.append(aggregate(d, AGG[tf][1], src in CRYPTO_SRC) if tf in AGG else d)
+            else:
+                new_events += detect_set(set_name, [a["name"] for a in assets], data, now_ms, lookback, tf, cycles)
                 continue
-            new_events += detect_set(set_name, [a["name"] for a in assets], data, now_ms, lookback, tf, cycles)
+            log(f"   {set_name} ({tf_name(tf)}) skipped (missing data)")
 
     # unsent events only, oldest first
     fresh = sorted([e for e in new_events if e["key"] not in state["sent"]], key=lambda e: e["ts"])
