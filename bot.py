@@ -33,18 +33,19 @@ from zoneinfo import ZoneInfo
 
 # ═══════════════════════════════ SETTINGS (edit here) ═══════════════════════════════
 TIMEFRAME_MIN = 5            # candle size used for the analysis: 1, 5, 15, 30, 60 or 240
-CYCLES = ["Year", "Quad", "Quarter", "Month", "Week", "Day", "Session"]   # any of: Quad, Year, Quarter, Month, Week, Day, Session, Micro
+CYCLES = ["Quad", "Quarter", "Month", "Week", "Day", "Session", "Micro"]   # any of: Quad, Year, Quarter, Month, Week, Day, Session, Micro
 MIN_BARS_PER_QUARTER = 3     # skip a cycle if one quarter has fewer candles than this
 MONTH_WEEKS_ON_4H = True     # on 4H, the Week cycle uses month weeks 1-4 as Q1-Q4
 QUAD_ANCHOR = 2024           # year that is Q1 of the 4-year cycle
 LOOKBACK_MIN = 180           # only report SMT that formed within the last N minutes
 # Slow cycles are checked on bigger candles so they need little history (cycles not listed use TIMEFRAME_MIN)
-CYCLE_TF = {"Quad": 43200, "Year": 10080, "Quarter": 1440, "Month": 240, "Week": 60, "Day": 15, "Session": 5}
+CYCLE_TF = {"Quad": 43200, "Year": 10080, "Quarter": 1440, "Month": 240, "Week": 60, "Day": 15, "Session": 5, "Micro": 1}
 # ^ candle size (minutes) each cycle is judged on, also where TCISD must close:
-#   Session 5m, Day 15m, Week 1H, Month 4H, Quarter 1D, Year 1W, Quad 1M
+#   Micro 1m, Session 5m, Day 15m, Week 1H, Month 4H, Quarter 1D, Year 1W, Quad 1M
 # Slow cycles end rarely, so they get a longer "recent" window than LOOKBACK_MIN (minutes)
 CYCLE_LOOKBACK_MIN = {"Quad": 1440, "Year": 1440, "Quarter": 360, "Month": 180}
-YAHOO_DELAY_MIN = 15         # wait this long after a candle closes before trusting delayed Yahoo data
+# Micro moves fast, so a late alert is worth little: only report Micro from the last N minutes (ignored when you run with --lookback)
+CYCLE_LOOKBACK_CAP = {"Micro": 30}
 ERROR_NOTICE_HOURS = 6       # how often a "data problem" notice may be sent per asset
 
 SEND_TCISD = True            # the only alert: TCISD confirmed after a valid SMT
@@ -72,16 +73,16 @@ SETS = {
         {"name": "ETHUSD", "src": [("coinbase", "ETH-USD"), ("okx", "ETH-USDT-SWAP"), ("bybit", "ETHUSDT")]},
         {"name": "XRPUSD", "src": [("coinbase", "XRP-USD"), ("okx", "XRP-USDT-SWAP"), ("bybit", "XRPUSDT")]},
     ],
-    # "fast" = near real-time perpetuals, used for Session (indices) or Session + Day (metals)
-    # "src"  = long history, used by the higher cycles, and as backup if "fast" fails
+    # "fast" = near real-time perpetuals, used on small candles (Week / Day / Session)
+    # "src"  = long history, used by Month / Quarter / Quad and as backup if "fast" fails
     "Set 2": [
         {"name": "NDX", "fast": [("hyperliquid", "xyz:XYZ100")], "src": [("yahoo", "NQ=F"), ("yahoo", "^NDX")]},
         {"name": "SPX", "fast": [("hyperliquid", "xyz:SP500")], "src": [("yahoo", "ES=F"), ("yahoo", "^GSPC")]},
         {"name": "DJI", "fast": [("mexc", "US30_USDT")], "src": [("yahoo", "YM=F"), ("yahoo", "^DJI")]},
     ],
     "Set 3": [
-        {"name": "XAUUSD", "fast_tf": 15, "fast": [("hyperliquid", "xyz:GOLD")], "src": [("yahoo", "GC=F"), ("twelve", "XAU/USD")]},
-        {"name": "XAGUSD", "fast_tf": 15, "fast": [("hyperliquid", "xyz:SILVER")], "src": [("yahoo", "SI=F"), ("twelve", "XAG/USD")]},
+        {"name": "XAUUSD", "fast": [("hyperliquid", "xyz:GOLD")], "src": [("yahoo", "GC=F"), ("twelve", "XAU/USD")]},
+        {"name": "XAGUSD", "fast": [("hyperliquid", "xyz:SILVER")], "src": [("yahoo", "SI=F"), ("twelve", "XAG/USD")]},
     ],
 }
 # ═══════════════════════════════════════════════════════════════════════════════════
@@ -286,11 +287,7 @@ def f_yahoo(sym, tf, n):
         o, h, l, c = q["open"][i], q["high"][i], q["low"][i], q["close"][i]
         if None in (o, h, l, c):
             continue
-        key = int(ts) * 1000
-        if tf == 1440:  # stamp daily candles at the 18:00 NY day start, so they close at 18:00, not midnight
-            day = datetime.fromtimestamp(int(ts) + 21600, tz=NY).date()
-            key = nominal(day.year, day.month, day.day)
-        out[key] = (float(o), float(h), float(l), float(c))
+        out[int(ts) * 1000] = (float(o), float(h), float(l), float(c))
     return out
 
 
@@ -338,7 +335,7 @@ PROVIDERS = {"hyperliquid": f_hyperliquid, "mexc": f_mexc, "bybit": f_bybit, "ok
 def fetch_asset(asset, n_bars, tf):
     """try each source in order; returns (candles, source_name) or (None, last_error)"""
     err = "no source"
-    fast = asset.get("fast", []) if tf <= asset.get("fast_tf", 5) else []      # indices: Session only; metals: Session + Day
+    fast = asset.get("fast", []) if tf <= 15 else []
     for prov, sym in fast + asset["src"]:
         try:
             data = PROVIDERS[prov](sym, tf, n_bars)
@@ -444,7 +441,10 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
         sec = CYCLE_SEC[cyc] if not (cyc == "Week" and REMAP_4H) else 604800
         if sec / (tf * 60) < MIN_BARS_PER_QUARTER:
             continue
-        min_event_ms = now_ms - max(lookback, CYCLE_LOOKBACK_MIN.get(cyc, 0)) * 60_000
+        window = max(lookback, CYCLE_LOOKBACK_MIN.get(cyc, 0))
+        if lookback <= LOOKBACK_MIN:
+            window = min(window, CYCLE_LOOKBACK_CAP.get(cyc, window))
+        min_event_ms = now_ms - window * 60_000
         label = "Month" if (cyc == "Week" and REMAP_4H) else cyc
         head = f"{set_name} ({'/'.join(names)}) · {tf_name(tf)} data"
 
@@ -669,16 +669,13 @@ def main():
         for set_name in ENABLED_SETS:
             assets = SETS[set_name]
             data = []
-            delay = 0
             for a in assets:
                 d, src = raw[(set_name, a["name"], base)]
                 if d is None:
                     break
-                if src == "yahoo":
-                    delay = YAHOO_DELAY_MIN * 60_000
                 data.append(aggregate(d, AGG[tf][1], src in CRYPTO_SRC) if tf in AGG else d)
             else:
-                new_events += detect_set(set_name, [a["name"] for a in assets], data, now_ms - delay, lookback, tf, cycles)
+                new_events += detect_set(set_name, [a["name"] for a in assets], data, now_ms, lookback, tf, cycles)
                 continue
             log(f"   {set_name} ({tf_name(tf)}) skipped (missing data)")
 
@@ -724,5 +721,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
