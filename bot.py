@@ -33,19 +33,17 @@ from zoneinfo import ZoneInfo
 
 # ═══════════════════════════════ SETTINGS (edit here) ═══════════════════════════════
 TIMEFRAME_MIN = 5            # candle size used for the analysis: 1, 5, 15, 30, 60 or 240
-CYCLES = ["Quad", "Quarter", "Month", "Week", "Day", "Session", "Micro"]   # any of: Quad, Year, Quarter, Month, Week, Day, Session, Micro
+CYCLES = [“Year”, "Quad", "Quarter", "Month", "Week", "Day", "Session"]   # any of: Quad, Year, Quarter, Month, Week, Day, Session, Micro
 MIN_BARS_PER_QUARTER = 3     # skip a cycle if one quarter has fewer candles than this
 MONTH_WEEKS_ON_4H = True     # on 4H, the Week cycle uses month weeks 1-4 as Q1-Q4
 QUAD_ANCHOR = 2024           # year that is Q1 of the 4-year cycle
 LOOKBACK_MIN = 180           # only report SMT that formed within the last N minutes
 # Slow cycles are checked on bigger candles so they need little history (cycles not listed use TIMEFRAME_MIN)
-CYCLE_TF = {"Quad": 43200, "Year": 10080, "Quarter": 1440, "Month": 240, "Week": 60, "Day": 15, "Session": 5, "Micro": 1}
+CYCLE_TF = {"Quad": 43200, "Year": 10080, "Quarter": 1440, "Month": 240, "Week": 60, "Day": 15, "Session": 5}
 # ^ candle size (minutes) each cycle is judged on, also where TCISD must close:
-#   Micro 1m, Session 5m, Day 15m, Week 1H, Month 4H, Quarter 1D, Year 1W, Quad 1M
+#   Session 5m, Day 15m, Week 1H, Month 4H, Quarter 1D, Year 1W, Quad 1M
 # Slow cycles end rarely, so they get a longer "recent" window than LOOKBACK_MIN (minutes)
 CYCLE_LOOKBACK_MIN = {"Quad": 1440, "Year": 1440, "Quarter": 360, "Month": 180}
-# Micro moves fast, so a late alert is worth little: only report Micro from the last N minutes (ignored when you run with --lookback)
-CYCLE_LOOKBACK_CAP = {"Micro": 30}
 ERROR_NOTICE_HOURS = 6       # how often a "data problem" notice may be sent per asset
 
 SEND_TCISD = True            # the only alert: TCISD confirmed after a valid SMT
@@ -441,10 +439,7 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
         sec = CYCLE_SEC[cyc] if not (cyc == "Week" and REMAP_4H) else 604800
         if sec / (tf * 60) < MIN_BARS_PER_QUARTER:
             continue
-        window = max(lookback, CYCLE_LOOKBACK_MIN.get(cyc, 0))
-        if lookback <= LOOKBACK_MIN:
-            window = min(window, CYCLE_LOOKBACK_CAP.get(cyc, window))
-        min_event_ms = now_ms - window * 60_000
+        min_event_ms = now_ms - max(lookback, CYCLE_LOOKBACK_MIN.get(cyc, 0)) * 60_000
         label = "Month" if (cyc == "Week" and REMAP_4H) else cyc
         head = f"{set_name} ({'/'.join(names)}) · {tf_name(tf)} data"
 
