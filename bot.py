@@ -6,13 +6,14 @@ Every run it:
   1. downloads recent candles for 3 sets x 3 correlated assets
   2. re-checks the running quarter of each cycle on every closed candle
   3. reports live SMT (bearish above / bullish below the True Open)
-  4. sends NEW ones to Telegram (already-sent ones are remembered in state.json)
+  4. sends NEW ones to Telegram + Discord (already-sent ones are remembered in state.json)
 
 Only the Python standard library is used - nothing to install.
 
 Secrets (set in GitHub -> Settings -> Secrets and variables -> Actions):
   TELEGRAM_BOT_TOKEN   required
   TELEGRAM_CHAT_ID     required
+  DISCORD_WEBHOOK      optional (Discord channel webhook URL, alerts are also sent there)
   TWELVE_DATA_KEY      optional (free twelvedata.com API key, backup source for indices / metals)
 
 Command line:
@@ -520,7 +521,7 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
     return events
 
 
-# ───────────────────────────── STATE / TELEGRAM ─────────────────────────────
+# ───────────────────────────── STATE / TELEGRAM / DISCORD ─────────────────────────────
 def load_state():
     try:
         with open(STATE_FILE) as f:
@@ -538,7 +539,42 @@ def save_state(s, now_ms):
         json.dump(s, f, indent=1, sort_keys=True)
 
 
-def send_telegram(text, dry):
+def send_discord(text, dry):
+    """send the same text to a Discord channel webhook (optional: needs the DISCORD_WEBHOOK secret)"""
+    url = os.environ.get("DISCORD_WEBHOOK", "").strip()
+    if not url or dry:
+        return True                      # not configured / dry run -> nothing to do, not an error
+    # Discord allows 2000 characters per message: split instead of cutting off
+    parts = [text[i:i + 1900] for i in range(0, len(text), 1900)] or [""]
+    for part in parts:
+        sent = False
+        for attempt in range(3):
+            try:
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps({"content": part}).encode(),
+                    headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 (qt-smt-bot)"},
+                )
+                with urllib.request.urlopen(req, timeout=25) as r:
+                    r.read()
+                sent = True
+                break
+            except urllib.error.HTTPError as e:
+                if e.code == 429:        # rate limited: wait, then retry
+                    time.sleep(2)
+                    continue
+                log("Discord HTTP error:", e.code, e.read().decode(errors="ignore")[:300])
+                return False
+            except Exception as e:  # noqa: BLE001
+                log("Discord error:", e)
+                time.sleep(2)
+        if not sent:
+            return False
+        time.sleep(0.4)
+    return True
+
+
+def _telegram_only(text, dry):
     if dry:
         log("--- DRY RUN, would send ---\n" + text + "\n---------------------------")
         return True
@@ -559,6 +595,15 @@ def send_telegram(text, dry):
             log("Telegram error:", e)
         time.sleep(2)
     return False
+
+
+def send_telegram(text, dry):
+    """send to Telegram AND Discord. The result only depends on Telegram (Discord is an extra copy),
+    so a Discord outage never makes the bot resend the same alert to Telegram."""
+    ok = _telegram_only(text, dry)
+    if not send_discord(text, dry):
+        log("Discord send failed (the alert still counts as sent through Telegram)")
+    return ok
 
 
 # ───────────────────────────── MAIN ─────────────────────────────
@@ -648,4 +693,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
