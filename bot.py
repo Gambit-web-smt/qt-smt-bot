@@ -6,9 +6,10 @@ Every run it:
   1. downloads recent candles for 3 sets x 3 correlated assets
   2. re-checks the running quarter of each cycle on every closed candle
   3. reports live SMT (bearish above / bullish below the True Open)
-  4. sends NEW ones to Telegram + Discord (already-sent ones are remembered in state.json)
+  4. sends NEW ones to Telegram + Discord with a chart image (already-sent ones are remembered in state.json)
 
-Only the Python standard library is used - nothing to install.
+The bot itself only needs the Python standard library; the chart image needs matplotlib (pip install matplotlib).
+If matplotlib is missing, alerts are sent as text only.
 
 Secrets (set in GitHub -> Settings -> Secrets and variables -> Actions):
   TELEGRAM_BOT_TOKEN   required
@@ -24,6 +25,7 @@ Command line:
 """
 import json
 import os
+import random
 import sys
 import time
 import urllib.error
@@ -39,8 +41,9 @@ MIN_BARS_PER_QUARTER = 3     # skip a cycle if one quarter has fewer candles tha
 MONTH_WEEKS_ON_4H = True     # on 4H, the Week cycle uses month weeks 1-4 as Q1-Q4
 QUAD_ANCHOR = 2024           # year that is Q1 of the 4-year cycle
 LOOKBACK_MIN = 180           # only report SMT that formed within the last N minutes
-# Slow cycles are checked on bigger candles so they need little history (cycles not listed use TIMEFRAME_MIN)
-CYCLE_TF = {"Quad": 1440, "Year": 1440, "Quarter": 60, "Month": 60}
+# Candle size (minutes) used to analyse each cycle: SMT, True Open, swing and TCISD confirmation all use these candles.
+# 5, 15, 60 (1H), 240 (4H), 1440 (1D), 10080 (1W), 43200 (1M). Cycles not listed use TIMEFRAME_MIN.
+CYCLE_TF = {"Session": 5, "Day": 15, "Week": 60, "Month": 240, "Quarter": 1440, "Year": 10080, "Quad": 43200}
 # Slow cycles end rarely, so they get a longer "recent" window than LOOKBACK_MIN (minutes)
 CYCLE_LOOKBACK_MIN = {"Quad": 1440, "Year": 1440, "Quarter": 360, "Month": 180}
 ERROR_NOTICE_HOURS = 6       # how often a "data problem" notice may be sent per asset
@@ -51,6 +54,16 @@ TCISD_LEVEL = "sequence"     # "sequence" = open of the first candle of the run,
 TCISD_BARS = 10              # candles after the swing in which a close must confirm
 INVALIDATE_BY_CLOSE = True   # False = a wick beyond the SMT extreme invalidates it
 MAX_ACTIVE_SMT = 6           # per cycle, same as the indicator
+SEND_CHART = True            # attach a chart image to every alert (first asset of the set)
+# candle size of the chart picture, per cycle (same choices as CYCLE_TF). Default: same as the analysis candles.
+CHART_TF = dict(CYCLE_TF)
+# how many candles the chart shows, per cycle
+CHART_BARS = {"Session": 80, "Day": 80, "Week": 80, "Month": 80, "Quarter": 80, "Year": 80, "Quad": 60, "Micro": 80}
+# Auto SD / Fib column drawn at every TCISD, same formula as the indicator:
+#   price = TCISD level + (SMT swing - TCISD level) * level      0 = TCISD, 1 = SMT swing, negative = beyond TCISD
+SHOW_SD = True
+SD_LEVELS = [0, -1, -2, -2.5, -3.5, -4]
+CHART_TF_NAME = {5: "5m", 15: "15m", 60: "1H", 240: "4H", 1440: "1D", 10080: "1W", 43200: "1M"}
 
 ENABLED_SETS = ["Set 1", "Set 2", "Set 3"]
 
@@ -94,7 +107,17 @@ REMAP_4H = MONTH_WEEKS_ON_4H and TIMEFRAME_MIN == 240
 
 
 def tf_name(tf):
-    return "1D" if tf == 1440 else f"{tf // 60}h" if tf >= 60 else f"{tf}m"
+    return ("1M" if tf == 43200 else "1W" if tf == 10080 else "1D" if tf == 1440
+            else f"{tf // 60}H" if tf >= 60 else f"{tf}m")
+
+
+def bar_end(ts, tf):
+    """closing time (ms) of the candle that opens at ts; monthly candles have different lengths"""
+    if tf == 43200:
+        d = datetime.fromtimestamp(ts / 1000, tz=timezone.utc)
+        y, m = (d.year + 1, 1) if d.month == 12 else (d.year, d.month + 1)
+        return int(datetime(y, m, 1, tzinfo=timezone.utc).timestamp() * 1000)
+    return ts + tf * 60_000
 
 
 def cycle_tf(cyc):
@@ -288,6 +311,21 @@ def fetch_asset(asset, n_bars, tf):
     return None, err
 
 
+_base_cache = {}
+
+
+def fetch_cached(asset, n, base):
+    """fetch_asset, but a bigger download of the same asset + candle size is reused within one run"""
+    k = (asset["name"], base)
+    hit = _base_cache.get(k)
+    if hit and hit[2] >= n:
+        return hit[0], hit[1]
+    d, src = fetch_asset(asset, n, base)
+    if d is not None:
+        _base_cache[k] = (d, src, n)
+    return d, src
+
+
 # ───────────────────────────── QUARTER INDEX ─────────────────────────────
 _qcache = {}
 
@@ -374,7 +412,6 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
     The first asset of the set plays the role of the chart symbol (True Open, swing, invalidation, TCISD).
     """
     grid = sorted(set().union(*[d.keys() for d in data]))
-    tf_ms = tf * 60_000
     # never judge a candle that one of the three feeds has not delivered yet (avoids false SMT)
     last_ts = min(max(d) for d in data)
     events = []
@@ -386,10 +423,10 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
         label = "Month" if (cyc == "Week" and REMAP_4H) else cyc
         head = f"{set_name} ({'/'.join(names)}) · {tf_name(tf)} data"
 
-        def emit(ts, key, text, parent=None):
-            if ts + tf_ms >= min_event_ms:
-                when = datetime.fromtimestamp((ts + tf_ms) / 1000, tz=NY).strftime("%m-%d %H:%M")
-                events.append({"ts": ts, "key": key, "parent": parent,
+        def emit(ts, key, text, parent=None, chart=None):
+            if bar_end(ts, tf) >= min_event_ms:
+                when = datetime.fromtimestamp(bar_end(ts, tf) / 1000, tz=NY).strftime("%m-%d %H:%M")
+                events.append({"ts": ts, "key": key, "parent": parent, "chart": chart,
                                "text": f"{text}\n{head}\nCandle closed {when} NY"})
 
         def cancel(ts, key, what, why):
@@ -414,19 +451,28 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
                 if SEND_TCISD and e["sent"]:
                     e["tc_key"] = f"{e['key']}|tc|{e['sw_ts']}"
                     icon = "🟩" if e["bull"] else "🟥"
-                    emit(ts, e["tc_key"], f"{icon} {e['name']} SMT + TCISD confirmed (live)\n{e['info']}\n{names[0]} closed through {e['level']:g}")
+                    chart = None
+                    if SEND_CHART:
+                        s0 = max(0, min(i - CHART_BARS.get(cyc, 80) + 1, e["sw"] - 5))
+                        # bars/ts/tf = fallback picture in the analysis candle size; the rest are times and prices
+                        chart = {"bars": bars[s0:i + 1], "ts": bar_ts[s0:i + 1], "tf": tf,
+                                 "sw_ts": e["sw_ts"], "t_conf": bar_ts[i], "lv": e["lv"], "tcisd": e["level"],
+                                 "true_open": true_open, "q_start": q_start, "bull": e["bull"],
+                                 "cycle": cyc, "set": set_name, "title": f"{names[0]} · {e['name']}"}
+                    emit(ts, e["tc_key"], f"{icon} {e['name']} SMT + TCISD confirmed (live)\n{e['info']}\n{names[0]} closed through {e['level']:g}",
+                         chart=chart)
                 e["level"] = None
 
         cur = [[None] * len(data) for _ in range(4)]     # [high, low, bodyHigh, bodyLow] per asset
         prv = [[None] * len(data) for _ in range(4)]
-        bars, entries = [], []                   # reference-asset candles, live + past SMTs
+        bars, bar_ts, entries = [], [], []       # reference-asset candles (+ their times), live + past SMTs
         live = {"bear": None, "bull": None}
         count = {"bear": 0, "bull": 0}
         last_q, q_start, true_open, need_to = None, None, None, False
         chi = clo = None                         # (price, bar index, ts) of the quarter's extremes
 
         for ts in grid:
-            if ts > last_ts or ts + tf_ms > now_ms:
+            if ts > last_ts or bar_end(ts, tf) > now_ms:
                 break
             q = quarter_index(ts, cyc)
             if q != last_q:
@@ -445,6 +491,7 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
             i = None
             if ref:
                 bars.append(ref)
+                bar_ts.append(ts)
                 i = len(bars) - 1
                 o, h, l, c = ref
                 if need_to:
@@ -539,6 +586,18 @@ def save_state(s, now_ms):
         json.dump(s, f, indent=1, sort_keys=True)
 
 
+def multipart(fields, file_field, filename, data):
+    """build a multipart/form-data body (stdlib only) with text fields + one PNG file"""
+    bd = "----qtsmt" + os.urandom(8).hex()
+    out = []
+    for k, v in fields.items():
+        out.append(f'--{bd}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
+    out.append(f'--{bd}\r\nContent-Disposition: form-data; name="{file_field}"; filename="{filename}"\r\n'
+               f'Content-Type: image/png\r\n\r\n'.encode() + data + b"\r\n")
+    out.append(f"--{bd}--\r\n".encode())
+    return b"".join(out), f"multipart/form-data; boundary={bd}"
+
+
 def send_discord(text, dry):
     """send the same text to a Discord channel webhook (optional: needs the DISCORD_WEBHOOK secret)"""
     url = os.environ.get("DISCORD_WEBHOOK", "").strip()
@@ -574,6 +633,29 @@ def send_discord(text, dry):
     return True
 
 
+def send_discord_photo(png, text):
+    url = os.environ.get("DISCORD_WEBHOOK", "").strip()
+    if not url:
+        return True
+    body, ctype = multipart({"payload_json": json.dumps({"content": text[:1900]})}, "files[0]", "chart.png", png)
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(url, data=body, headers={"Content-Type": ctype, "User-Agent": "Mozilla/5.0 (qt-smt-bot)"})
+            with urllib.request.urlopen(req, timeout=40) as r:
+                r.read()
+            return True
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                time.sleep(2)
+                continue
+            log("Discord photo HTTP error:", e.code, e.read().decode(errors="ignore")[:300])
+            return False
+        except Exception as e:  # noqa: BLE001
+            log("Discord photo error:", e)
+            time.sleep(2)
+    return False
+
+
 def _telegram_only(text, dry):
     if dry:
         log("--- DRY RUN, would send ---\n" + text + "\n---------------------------")
@@ -597,13 +679,222 @@ def _telegram_only(text, dry):
     return False
 
 
+def _telegram_photo(png, caption):
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat:
+        log("ERROR: TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID secrets are missing")
+        return False
+    body, ctype = multipart({"chat_id": chat, "caption": caption[:1024]}, "photo", "chart.png", png)
+    for attempt in range(2):
+        try:
+            req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendPhoto", data=body,
+                                         headers={"Content-Type": ctype, "User-Agent": "Mozilla/5.0 (qt-smt-bot)"})
+            with urllib.request.urlopen(req, timeout=40) as r:
+                d = json.loads(r.read().decode())
+            if d.get("ok"):
+                return True
+            log("Telegram photo refused:", d)
+        except urllib.error.HTTPError as e:
+            log("Telegram photo HTTP error:", e.code, e.read().decode(errors="ignore")[:300])
+        except Exception as e:  # noqa: BLE001
+            log("Telegram photo error:", e)
+        time.sleep(2)
+    return False
+
+
 def send_telegram(text, dry):
-    """send to Telegram AND Discord. The result only depends on Telegram (Discord is an extra copy),
+    """send text to Telegram AND Discord. The result only depends on Telegram (Discord is an extra copy),
     so a Discord outage never makes the bot resend the same alert to Telegram."""
     ok = _telegram_only(text, dry)
     if not send_discord(text, dry):
         log("Discord send failed (the alert still counts as sent through Telegram)")
     return ok
+
+
+def send_alert(text, dry, png=None):
+    """alert with a chart image (caption = text). Falls back to plain text if the picture cannot be sent."""
+    if png is None:
+        return send_telegram(text, dry)
+    if dry:
+        log(f"--- DRY RUN, would send (+ chart image, {len(png)} bytes) ---\n" + text + "\n---------------------------")
+        return True
+    if len(text) <= 1024:
+        ok = _telegram_photo(png, text)
+    else:                                     # caption limit: picture with the headline, then the full text
+        ok = _telegram_photo(png, text.split("\n")[0]) and _telegram_only(text, dry)
+    if not ok:
+        log("chart could not be sent, falling back to text only")
+        return send_telegram(text, dry)
+    if not send_discord_photo(png, text):
+        log("Discord send failed (the alert still counts as sent through Telegram)")
+    return True
+
+
+# ───────────────────────────── CHART ─────────────────────────────
+def resample(data, kind):
+    """build 4H (New York 18:00 anchored, like the trading day), weekly (Monday) or monthly candles from smaller ones"""
+    out = {}
+    for ts in sorted(data):
+        o, h, l, c = data[ts]
+        if kind == "4h":
+            t = datetime.fromtimestamp(ts / 1000, tz=NY)
+            key = ts - ((t.hour * 60 + t.minute + 360) % 240) * 60_000
+        else:
+            d = datetime.fromtimestamp(ts / 1000, tz=timezone.utc).date()
+            d = d - timedelta(days=d.weekday()) if kind == "1w" else d.replace(day=1)
+            key = int(datetime(d.year, d.month, d.day, tzinfo=timezone.utc).timestamp() * 1000)
+        b = out.get(key)
+        out[key] = (o, h, l, c) if b is None else (b[0], max(b[1], h), min(b[2], l), c)
+    return out
+
+
+def get_candles(asset, ctf, n_bars):
+    """n_bars candles of candle size ctf for one asset: fetched directly, or built from 1H / 1D candles"""
+    base, kind, mult = {240: (60, "4h", 4), 10080: (1440, "1w", 7), 43200: (1440, "1m", 31)}.get(ctf, (ctf, None, 1))
+    d, src = fetch_cached(asset, n_bars * mult + 10, base)
+    if d is None:
+        return None, src
+    return (resample(d, kind) if kind else d), src
+
+
+def chart_needs_fetch(c):
+    """True when the analysis candles of the alert cannot be drawn as they are (other candle size or too few candles)"""
+    return CHART_TF.get(c["cycle"], c["tf"]) != c["tf"] or len(c["bars"]) < CHART_BARS.get(c["cycle"], 80)
+
+
+def chart_view(c, cache, need):
+    """pick the candles to draw: the chart candle size of the cycle (fallback: the analysis candles of the alert)"""
+    ctf = CHART_TF.get(c["cycle"], c["tf"])
+    if not chart_needs_fetch(c):
+        return c["bars"], c["ts"], c["tf"]
+    key = (c["set"], ctf)
+    if key not in cache:
+        cache[key] = get_candles(SETS[c["set"]][0], ctf, need[key])
+        log(f"   chart {c['set']} {CHART_TF_NAME.get(ctf, ctf)}: " + (f"{len(cache[key][0])} candles via {cache[key][1]}" if cache[key][0] else f"failed ({cache[key][1]})"))
+    data = cache[key][0]
+    if data:
+        keys = [k for k in sorted(data) if k <= c["t_conf"]][-CHART_BARS.get(c["cycle"], 80):]
+        if len(keys) >= 10:
+            return [data[k] for k in keys], keys, ctf
+    log("   chart: using the analysis candles instead (chart candles not available)")
+    return c["bars"], c["ts"], c["tf"]
+
+
+def render_chart(c):
+    """candlestick PNG (bytes) of the reference asset: True Open, SMT extreme, TCISD level, swing + confirmation candle"""
+    try:
+        import io
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib.patches import Rectangle
+    except Exception as e:  # noqa: BLE001
+        log("chart skipped (matplotlib not installed):", e)
+        return None
+    try:
+        bars, ts, n = c["bars"], c["ts"], len(c["bars"])
+        bull = c["bull"]
+
+        def idx_at(t):                      # chart candle that contains time t
+            return max(0, max((k for k in range(n) if ts[k] <= t), default=0))
+        sw = idx_at(c["sw_ts"])
+        bg, fg, grid, up, dn = "#131722", "#d1d4dc", "#2a2e39", "#26a69a", "#ef5350"
+        fig, ax = plt.subplots(figsize=(11, 5.6), dpi=110)
+        fig.patch.set_facecolor(bg)
+        ax.set_facecolor(bg)
+
+        ys = [b[1] for b in bars] + [b[2] for b in bars]
+        for v in (c["lv"], c["tcisd"], c["true_open"]):
+            if v is not None:
+                ys.append(v)
+        lo, hi = min(ys), max(ys)
+        sd = []                              # (level, price); levels far outside the candles are left out
+        if SHOW_SD and c["tcisd"] is not None and c["lv"] != c["tcisd"]:
+            span = hi - lo
+            for k in SD_LEVELS:
+                y = c["tcisd"] + (c["lv"] - c["tcisd"]) * k
+                if lo - span <= y <= hi + span:
+                    sd.append((k, y))
+            ys += [y for _, y in sd]
+            lo, hi = min(ys), max(ys)
+        pad = (hi - lo) * 0.08 or 1.0
+        min_body = (hi - lo) * 0.002
+
+        for k, (o, h, l, cl) in enumerate(bars):
+            col = up if cl >= o else dn
+            ax.vlines(k, l, h, color=col, linewidth=1)
+            ax.add_patch(Rectangle((k - 0.32, min(o, cl)), 0.64, max(abs(cl - o), min_body), color=col, linewidth=0))
+
+        def hline(y, color, label, x0=0, style="--"):
+            if y is None:
+                return
+            ax.hlines(y, x0, n - 1, colors=color, linestyles=style, linewidth=1.2)
+            ax.text(n - 0.4, y, f" {label} {y:g}", color=color, va="center", ha="left", fontsize=8)
+
+        if c["q_start"] is not None and ts and c["q_start"] >= ts[0]:
+            q_ix = idx_at(c["q_start"])
+            ax.axvline(q_ix, color="#787b86", linestyle=":", linewidth=1)
+            ax.text(q_ix, hi + pad * 0.85, " quarter start", color="#787b86", fontsize=8, va="top")
+        hline(c["true_open"], "#f5c542", "True Open")
+        hline(c["lv"], "#2ecc71" if bull else "#ff5252", "SMT low" if bull else "SMT high", sw)
+        hline(c["tcisd"], "#ff9800", "TCISD", max(0, sw - 1), style="-")
+
+        if sd:                               # SD column in the right margin
+            x1 = n + 0.22 * n
+            x2 = x1 + max(3.0, 0.05 * n)
+            sy = [y for _, y in sd]
+            ax.add_patch(Rectangle((x1, min(sy)), x2 - x1, max(sy) - min(sy), facecolor="#787b86", alpha=0.18, linewidth=0))
+            for k, y in sd:
+                ax.hlines(y, x1, x2, colors="#9598a1", linewidth=1)
+                ax.text(x2 + 0.3, y, f"{k:g}  {y:g}", color="#9598a1", va="center", ha="left", fontsize=7)
+            ax.text(x1, max(sy) + pad * 0.25, "SD from TCISD", color="#9598a1", fontsize=7, ha="left", va="bottom")
+
+        if sw < n - 1:
+            if bull:
+                ax.plot(sw, bars[sw][2] - pad * 0.3, marker="^", color="#2ecc71", markersize=9)
+            else:
+                ax.plot(sw, bars[sw][1] + pad * 0.3, marker="v", color="#ff5252", markersize=9)
+        ax.plot(n - 1, bars[-1][3], marker="o", markersize=9, markerfacecolor="none", markeredgecolor="#ffffff")
+
+        ax.set_xlim(-1, n + (max(18, n * 0.6) if sd else max(8, n * 0.22)))
+        ax.set_ylim(lo - pad, hi + pad)
+        step = max(1, n // 8)
+        idx = list(range(0, n, step))
+        fmt = "%Y-%m" if c["tf"] >= 43200 else "%y-%m-%d" if c["tf"] >= 10080 else "%m-%d" if c["tf"] >= 1440 else "%m-%d %H:%M"
+        ax.set_xticks(idx)
+        ax.set_xticklabels([datetime.fromtimestamp(ts[k] / 1000, tz=NY).strftime(fmt) for k in idx], rotation=30, ha="right")
+        ax.tick_params(colors=fg, labelsize=8)
+        ax.grid(color=grid, linewidth=0.5)
+        for sp in ax.spines.values():
+            sp.set_color(grid)
+        ax.set_title(f"{c['title']} · {CHART_TF_NAME.get(c['tf'], str(c['tf']) + 'm')} chart (NY time)", color=fg, fontsize=11, loc="left")
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", facecolor=bg, bbox_inches="tight")
+        plt.close(fig)
+        return buf.getvalue()
+    except Exception as e:  # noqa: BLE001
+        log("chart error:", type(e).__name__, e)
+        return None
+
+
+def demo_chart():
+    """fake chart, only used by --test to check that the picture works"""
+    rnd = random.Random(7)
+    price, bars, ts = 100.0, [], []
+    t0 = int(time.time() * 1000) // 300_000 * 300_000 - 60 * 300_000
+    for k in range(60):
+        o = price
+        cl = o + rnd.uniform(-0.6, 0.6) + (0.08 if k < 35 else -0.3)
+        h = max(o, cl) + rnd.uniform(0.05, 0.4)
+        l = min(o, cl) - rnd.uniform(0.05, 0.4)
+        bars.append((o, h, l, cl))
+        ts.append(t0 + k * 300_000)
+        price = cl
+    sw = max(range(len(bars)), key=lambda k: bars[k][1])
+    return {"bars": bars, "ts": ts, "tf": 5, "sw_ts": ts[sw], "t_conf": ts[-1], "lv": bars[sw][1], "tcisd": bars[sw][0],
+            "true_open": bars[10][0], "q_start": ts[8], "bull": False, "cycle": "Session", "set": "Set 2",
+            "title": "DEMO (not a real alert) · NDX"}
 
 
 # ───────────────────────────── MAIN ─────────────────────────────
@@ -615,7 +906,9 @@ def main():
         lookback = int(args[args.index("--lookback") + 1])
 
     if "--test" in args:
-        ok = send_telegram(f"✅ QT SMT Bot connected\nTF {TIMEFRAME_MIN}m · cycles: {', '.join(CYCLES)}\nSets: {', '.join(ENABLED_SETS)}", dry)
+        msg = (f"✅ QT SMT Bot connected\nCycles: {', '.join(f'{c} {tf_name(cycle_tf(c))}' for c in CYCLES)}"
+               f"\nSets: {', '.join(ENABLED_SETS)}")
+        ok = send_alert(msg, dry, render_chart(demo_chart()) if SEND_CHART else None)
         sys.exit(0 if ok else 1)
 
     now_ms = int(time.time() * 1000)
@@ -639,7 +932,7 @@ def main():
             assets = SETS[set_name]
             data, ok = [], True
             for a in assets:
-                d, src = fetch_asset(a, n_bars, tf)
+                d, src = get_candles(a, tf, n_bars)
                 if d is None:
                     ok = False
                     errors.append((f"{set_name}:{a['name']}:{tf}", f"{a['name']} ({set_name}, {tf_name(tf)}): {src}"))
@@ -660,25 +953,29 @@ def main():
 
     if fresh:
         stamp = datetime.fromtimestamp(now_ms / 1000, tz=NY).strftime("%Y-%m-%d %H:%M")
-        # Telegram allows ~4096 characters per message: split into several messages instead of cutting events off
-        chunks, cur_ev, cur_len = [], [], 0
+        # how many chart candles each (set, candle size) needs, including the age of the alert
+        need, cache = {}, {}
         for e in fresh:
-            if cur_ev and cur_len + len(e["text"]) + 2 > 3500:
-                chunks.append(cur_ev)
-                cur_ev, cur_len = [], 0
-            cur_ev.append(e)
-            cur_len += len(e["text"]) + 2
-        if cur_ev:
-            chunks.append(cur_ev)
-        for part in chunks:
-            text = "\n\n".join(e["text"] for e in part) + f"\n\n{stamp} NY"
-            if send_telegram(text, dry):
+            c = e.get("chart")
+            ctf = CHART_TF.get(c["cycle"], c["tf"]) if c else None
+            if SEND_CHART and c and chart_needs_fetch(c):
+                age = int((now_ms - c["t_conf"]) / (ctf * 60_000)) + 1
+                k = (c["set"], ctf)
+                need[k] = max(need.get(k, 0), CHART_BARS.get(c["cycle"], 80) + age)
+        for n_sent, e in enumerate(fresh):
+            text = e["text"] + f"\n\n{stamp} NY"
+            png = None
+            if SEND_CHART and e.get("chart"):
+                b_, t_, tf_ = chart_view(e["chart"], cache, need)
+                png = render_chart({**e["chart"], "bars": b_, "ts": t_, "tf": tf_})
+            if send_alert(text, dry, png):
                 if not dry:
-                    for e in part:
-                        state["sent"][e["key"]] = now_ms
+                    state["sent"][e["key"]] = now_ms
             else:
-                log("send failed - these events stay unsent and will be retried next run")
+                log("send failed - this and the remaining events stay unsent and will be retried next run")
                 break
+            if n_sent < len(fresh) - 1:
+                time.sleep(1.2)             # stay below the Telegram / Discord rate limits
 
     # throttled data-problem notices
     for key, msg in errors:
@@ -693,3 +990,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
