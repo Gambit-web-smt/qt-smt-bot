@@ -23,6 +23,8 @@ Command line:
   python bot.py --dry        do not send anything, only print what would be sent
   python bot.py --lookback 720   look back 720 min instead of LOOKBACK_MIN (use with --dry to check the logic)
 """
+import bisect
+import csv
 import json
 import os
 import random
@@ -51,7 +53,22 @@ ERROR_NOTICE_HOURS = 6       # how often a "data problem" notice may be sent per
 SEND_TCISD = True            # the only alert: TCISD confirmed after a valid SMT
 SEND_REMOVED = False         # tell me when a sent SMT / TCISD disappears from the chart
 TCISD_LEVEL = "sequence"     # "sequence" = open of the first candle of the run, "candle" = open of the last one
-TCISD_BARS = 0               # max candles after the swing for the confirming close (0 = no limit, only SMT invalidation)
+TCISD_BARS = 10              # max candles after the swing for the confirming close (0 = no limit)
+
+# ── noise filters (True / False) ──
+FILTER_TCISD_TRUE_OPEN = True    # TCISD level AND confirming close below True Open (bullish) / above it (bearish)
+FILTER_DISPLACEMENT = True       # confirming body must be bigger than the average of the previous bodies
+DISPLACEMENT_BARS = 10
+FILTER_HTF_ALIGN = False         # needs a live SMT in the same direction on a higher cycle
+HTF_PARENTS = {"Session": ("Day", "Week"), "Day": ("Week",), "Week": ("Month",), "Month": ("Quarter",),
+               "Quarter": ("Year",), "Year": ("Quad",)}
+FILTER_ONE_PER_QUARTER = True    # only the first confirmed signal per set + cycle + quarter
+FILTER_QUARTERS = True
+ALLOWED_QUARTERS = (3, 4)        # SMT in Q3 (vs Q2) and in Q4 (vs Q3)
+LOG_SIGNALS = True               # write every signal (sent AND filtered) and its result to signals.csv
+TARGET_SD = -3.5                   # the result is "tp" when this SD level is hit before the SMT extreme ("sl")
+RECORDS = {}                     # confirmations found in this run
+BIAS = {}                        # (set, cycle) -> [(candle close time, sides with a live SMT)], filled every run
 INVALIDATE_BY_CLOSE = True   # False = a wick beyond the SMT extreme invalidates it
 MAX_ACTIVE_SMT = 6           # per cycle, same as the indicator
 SEND_CHART = True            # attach a chart image to every alert (first asset of the set)
@@ -99,6 +116,7 @@ SETS = {
 
 NY = ZoneInfo("America/New_York")
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json")
+CSV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "signals.csv")
 CYCLE_SEC = {"Quad": 31536000, "Year": 7889400, "Quarter": 1971000, "Month": 604800,
              "Week": 86400, "Day": 21600, "Session": 5400, "Micro": 1350}
 # how much history each cycle needs (the quarter that ended + the one before it + margin)
@@ -441,6 +459,44 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
             if e in entries:
                 entries.remove(e)
 
+        def blocked_by(ts, e, i):
+            """name of the first noise filter that rejects this confirmation, or None"""
+            bull, c = e["bull"], bars[i][3]
+            if FILTER_QUARTERS and e["q"] not in ALLOWED_QUARTERS:
+                return f"quarter Q{e['q']}"
+            if FILTER_ONE_PER_QUARTER and q_start in fired:
+                return "already one signal this quarter"
+            if FILTER_TCISD_TRUE_OPEN:
+                if true_open is None or not all((v < true_open) if bull else (v > true_open) for v in (e["level"], c)):
+                    return "TCISD / close on the wrong side of True Open"
+            if FILTER_DISPLACEMENT:
+                prev = [abs(b[3] - b[0]) for b in bars[max(0, i - DISPLACEMENT_BARS):i]]
+                if prev and abs(c - bars[i][0]) <= sum(prev) / len(prev):
+                    return "no displacement"
+            parents = [p for p in HTF_PARENTS.get(cyc, ()) if p in CYCLES]
+            if FILTER_HTF_ALIGN and parents:
+                for p in parents:
+                    hist = BIAS.get((set_name, p), [])
+                    k = bisect.bisect_right([h[0] for h in hist], bar_end(ts, tf))
+                    if k and bull in hist[k - 1][1]:
+                        break
+                else:
+                    return "no higher-cycle SMT in the same direction"
+            return None
+
+        def record(ts, e, i, why):
+            rid = f"{e['key']}|{e['sw_ts']}"
+            # entry = the latest close at the moment the bot can know about the signal (realistic when it is late)
+            entry, stop = bars[-1][3], e["lv"]
+            target = e["level"] + (stop - e["level"]) * TARGET_SD
+            missed = not (stop < entry < target) if e["bull"] else not (target < entry < stop)
+            RECORDS.setdefault(rid, {
+                "id": rid, "known_ms": bar_end(ts, tf), "tf": tf, "set": set_name, "asset": names[0], "cycle": cyc,
+                "quarter": e["q"], "side": "bull" if e["bull"] else "bear", "status": "filtered" if why else "signal",
+                "reason": why or "", "late_candles": len(bars) - 1 - i, "tcisd": f"{e['level']:g}",
+                "entry": f"{entry:g}", "stop": f"{stop:g}", "target": f"{target:g}",
+                "result": "missed" if missed else "open", "result_ms": ""})
+
         def check_tcisd(ts, e, i):
             """confirm on a close through the level, within TCISD_BARS of the swing"""
             if e["level"] is None:
@@ -449,7 +505,14 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
             if TCISD_BARS and i - e["sw"] > TCISD_BARS:
                 e["level"] = None
             elif (c > e["level"]) if e["bull"] else (c < e["level"]):
-                if SEND_TCISD and e["sent"]:
+                why = blocked_by(ts, e, i)       # the first body break decides
+                if LOG_SIGNALS and e["sent"] and bar_end(ts, tf) >= min_event_ms:
+                    record(ts, e, i, why)
+                if why:
+                    if bar_end(ts, tf) >= min_event_ms:
+                        log(f"   filtered {set_name} {e.get('name', label)}: {why}")
+                elif SEND_TCISD and e["sent"]:
+                    fired.add(q_start)
                     e["tc_key"] = f"{e['key']}|tc|{e['sw_ts']}"
                     icon = "🟩" if e["bull"] else "🟥"
                     chart = None
@@ -464,6 +527,8 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
                          chart=chart)
                 e["level"] = None
 
+        fired = set()                                    # quarters that already gave a signal
+        hist = BIAS[(set_name, cyc)] = []
         cur = [[None] * len(data) for _ in range(4)]     # [high, low, bodyHigh, bodyLow] per asset
         prv = [[None] * len(data) for _ in range(4)]
         bars, bar_ts, entries = [], [], []       # reference-asset candles (+ their times), live + past SMTs
@@ -542,7 +607,7 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
                 moved = e is None or e["lv"] != ext[0]
                 if e is None:
                     count[side] += 1
-                    e = {"bull": bull, "sent": False, "tc_key": None,
+                    e = {"bull": bull, "q": q + 1, "sent": False, "tc_key": None,
                          "key": f"{set_name}|{cyc}|{side}|{q_start}|{count[side]}"}
                 elif moved:
                     drop(ts, e, "SMT moved to a new extreme", whole_smt=False)
@@ -566,6 +631,7 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
                 if moved:
                     for j in range(e["sw"], i + 1):
                         check_tcisd(ts, e, j)
+            hist.append((bar_end(ts, tf), {e["bull"] for e in entries if e["sent"]}))
         # status for the Actions log: which SMTs are still waiting, and why
         if bars:
             for e in entries:
@@ -906,6 +972,58 @@ def demo_chart():
             "title": "DEMO (not a real alert) · NDX"}
 
 
+# ───────────────────────────── SIGNAL LOG ─────────────────────────────
+CSV_FIELDS = ["id", "time_ny", "known_ms", "tf", "set", "asset", "cycle", "quarter", "side", "status", "reason",
+              "late_candles", "tcisd", "entry", "stop", "target", "result", "result_ms"]
+
+
+def load_signals():
+    if not os.path.exists(CSV_FILE):
+        return {}
+    with open(CSV_FILE, newline="", encoding="utf-8") as f:
+        return {r["id"]: r for r in csv.DictReader(f)}
+
+
+def set_alert_entry(r, data, sent_ms):
+    """entry = price when the alert appears: close of the last closed candle at send time"""
+    last = max(ts for ts in data if bar_end(ts, r["tf"]) <= sent_ms)
+    entry, stop, target = data[last][3], float(r["stop"]), float(r["target"])
+    ok = (stop < entry < target) if r["side"] == "bull" else (target < entry < stop)
+    r.update(entry=f"{entry:g}", known_ms=sent_ms, result="open" if ok else "missed")
+
+
+def update_results(rows, prices, now_ms):
+    """open rows: which was touched first on later CLOSED candles? both in one candle counts as "sl" (worst case)"""
+    for r in rows.values():
+        tf = int(r["tf"])
+        data = prices.get((r["set"], tf))
+        if r["result"] != "open" or not data:
+            continue
+        bull, stop, target = r["side"] == "bull", float(r["stop"]), float(r["target"])
+        start = int(r["known_ms"])
+        if min(data) > start:             # history no longer reaches back to the signal
+            r["result"] = "unknown"
+            continue
+        for ts in sorted(data):
+            if ts < start or bar_end(ts, tf) > now_ms:
+                continue
+            _, h, l, _ = data[ts]
+            sl = l <= stop if bull else h >= stop
+            tp = h >= target if bull else l <= target
+            if sl or tp:
+                r["result"], r["result_ms"] = "sl" if sl else "tp", str(bar_end(ts, tf))
+                break
+
+
+def save_signals(rows):
+    with open(CSV_FILE, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+        w.writeheader()
+        for r in sorted(rows.values(), key=lambda r: int(r["known_ms"])):
+            r["time_ny"] = datetime.fromtimestamp(int(r["known_ms"]) / 1000, tz=NY).strftime("%Y-%m-%d %H:%M")
+            w.writerow(r)
+
+
 # ───────────────────────────── MAIN ─────────────────────────────
 def main():
     args = sys.argv[1:]
@@ -933,6 +1051,9 @@ def main():
     log(f"run {datetime.now(NY):%Y-%m-%d %H:%M} NY | " + " | ".join(f"{tf_name(t)}: {cs}" for t, cs in groups.items()))
 
     new_events = []
+    prices = {}                                   # (set, candle size) -> reference asset candles
+    RECORDS.clear()
+    alerted = {}                                  # records whose alert really went out in this run
     errors = []
     for tf, cycles in groups.items():
         days = max(HIST_DAYS[c] for c in cycles) + 1
@@ -951,6 +1072,7 @@ def main():
             if not ok:
                 log(f"   {set_name} ({tf_name(tf)}) skipped (missing data)")
                 continue
+            prices[(set_name, tf)] = data[0]
             new_events += detect_set(set_name, [a["name"] for a in assets], data, now_ms, lookback, tf, cycles)
 
     # unsent events only, oldest first
@@ -980,6 +1102,10 @@ def main():
             if send_alert(text, dry, png):
                 if not dry:
                     state["sent"][e["key"]] = now_ms
+                    r = RECORDS.get(e["key"].replace("|tc|", "|"))
+                    if r:
+                        set_alert_entry(r, prices[(r["set"], r["tf"])], int(time.time() * 1000))
+                        alerted[r["id"]] = r
             else:
                 log("send failed - this and the remaining events stay unsent and will be retried next run")
                 break
@@ -995,10 +1121,18 @@ def main():
 
     if not dry:
         save_state(state, now_ms)
+        if LOG_SIGNALS:
+            rows = load_signals()
+            for rid, r in RECORDS.items():
+                rows.setdefault(rid, r)
+            rows.update(alerted)                  # the entry at alert time wins over an earlier unsent record
+            update_results(rows, prices, now_ms)
+            save_signals(rows)
 
 
 if __name__ == "__main__":
     main()
+
 
 
 
