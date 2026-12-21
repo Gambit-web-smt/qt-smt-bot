@@ -51,7 +51,7 @@ ERROR_NOTICE_HOURS = 6       # how often a "data problem" notice may be sent per
 SEND_TCISD = True            # the only alert: TCISD confirmed after a valid SMT
 SEND_REMOVED = False         # tell me when a sent SMT / TCISD disappears from the chart
 TCISD_LEVEL = "sequence"     # "sequence" = open of the first candle of the run, "candle" = open of the last one
-TCISD_BARS = 10              # candles after the swing in which a close must confirm
+TCISD_BARS = 0               # max candles after the swing for the confirming close (0 = no limit, only SMT invalidation)
 INVALIDATE_BY_CLOSE = True   # False = a wick beyond the SMT extreme invalidates it
 MAX_ACTIVE_SMT = 6           # per cycle, same as the indicator
 SEND_CHART = True            # attach a chart image to every alert (first asset of the set)
@@ -262,7 +262,7 @@ def market_open(ts_ms):
 
 
 def f_hyperliquid(sym, tf, n):
-    iv = {1: "1m", 5: "5m", 15: "15m"}[tf]
+    iv = {1: "1m", 5: "5m", 15: "15m", 60: "1h", 240: "4h"}[tf]
     now = int(time.time() * 1000)
     rows = http_json("https://api.hyperliquid.xyz/info", {"Content-Type": "application/json"},
                      {"type": "candleSnapshot", "req": {"coin": sym, "interval": iv,
@@ -298,7 +298,8 @@ PROVIDERS = {"hyperliquid": f_hyperliquid, "mexc": f_mexc, "bybit": f_bybit, "ok
 def fetch_asset(asset, n_bars, tf):
     """try each source in order; returns (candles, source_name) or (None, last_error)"""
     err = "no source"
-    fast = asset.get("fast", []) if tf <= 15 else []
+    # crypto on Hyperliquid also serves 1H / 4H; "xyz:" markets only the small candles
+    fast = [(p, s) for p, s in asset.get("fast", []) if tf <= 15 or (tf <= 240 and p == "hyperliquid" and not s.startswith("xyz:"))]
     for prov, sym in fast + asset["src"]:
         try:
             data = PROVIDERS[prov](sym, tf, n_bars)
@@ -445,7 +446,7 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
             if e["level"] is None:
                 return
             c = bars[i][3]
-            if i - e["sw"] > TCISD_BARS:
+            if TCISD_BARS and i - e["sw"] > TCISD_BARS:
                 e["level"] = None
             elif (c > e["level"]) if e["bull"] else (c < e["level"]):
                 if SEND_TCISD and e["sent"]:
@@ -565,6 +566,12 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
                 if moved:
                     for j in range(e["sw"], i + 1):
                         check_tcisd(ts, e, j)
+        # status for the Actions log: which SMTs are still waiting, and why
+        if bars:
+            for e in entries:
+                if e["sent"] and e["level"] is not None:
+                    log(f"   wait {set_name} {e['name']}: no body close {'above' if e['bull'] else 'below'} "
+                        f"TCISD {e['level']:g} yet (last close {bars[-1][3]:g})")
     return events
 
 
@@ -752,6 +759,8 @@ def resample(data, kind):
 def get_candles(asset, ctf, n_bars):
     """n_bars candles of candle size ctf for one asset: fetched directly, or built from 1H / 1D candles"""
     base, kind, mult = {240: (60, "4h", 4), 10080: (1440, "1w", 7), 43200: (1440, "1m", 31)}.get(ctf, (ctf, None, 1))
+    if ctf == 240 and any(p == "hyperliquid" and not s.startswith("xyz:") for p, s in asset.get("fast", [])):
+        base, kind, mult = 240, None, 1          # native 4H candles (00:00 UTC), same as the TradingView chart
     d, src = fetch_cached(asset, n_bars * mult + 10, base)
     if d is None:
         return None, src
@@ -990,5 +999,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 
