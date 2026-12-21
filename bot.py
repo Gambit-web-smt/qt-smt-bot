@@ -79,9 +79,9 @@ SEND_BULLISH = True          # low swept by some assets, not all
 #   yahoo    = Yahoo Finance (NQ=F / ES=F / YM=F futures trade ~23h a day, unlike the cash indices ^NDX etc.)
 SETS = {
     "Set 1": [
-        {"name": "BTCUSD", "src": [("coinbase", "BTC-USD"), ("okx", "BTC-USDT-SWAP"), ("bybit", "BTCUSDT")]},
-        {"name": "ETHUSD", "src": [("coinbase", "ETH-USD"), ("okx", "ETH-USDT-SWAP"), ("bybit", "ETHUSDT")]},
-        {"name": "XRPUSD", "src": [("coinbase", "XRP-USD"), ("okx", "XRP-USDT-SWAP"), ("bybit", "XRPUSDT")]},
+        {"name": "BTCUSD", "fast": [("hyperliquid", "BTC")], "src": [("coinbase", "BTC-USD"), ("okx", "BTC-USDT-SWAP"), ("bybit", "BTCUSDT")]},
+        {"name": "ETHUSD", "fast": [("hyperliquid", "ETH")], "src": [("coinbase", "ETH-USD"), ("okx", "ETH-USDT-SWAP"), ("bybit", "ETHUSDT")]},
+        {"name": "XRPUSD", "fast": [("hyperliquid", "XRP")], "src": [("coinbase", "XRP-USD"), ("okx", "XRP-USDT-SWAP"), ("bybit", "XRPUSDT")]},
     ],
     # "fast" = near real-time perpetuals, used on small candles (Week / Day / Session)
     # "src"  = long history, used by Month / Quarter / Quad and as backup if "fast" fails
@@ -268,7 +268,7 @@ def f_hyperliquid(sym, tf, n):
                      {"type": "candleSnapshot", "req": {"coin": sym, "interval": iv,
                       "startTime": now - min(n, 5000) * tf * 60_000, "endTime": now}})
     return {int(r["t"]): (float(r["o"]), float(r["h"]), float(r["l"]), float(r["c"]))
-            for r in rows if market_open(int(r["t"]))}
+            for r in rows if not sym.startswith("xyz:") or market_open(int(r["t"]))}
 
 
 def f_mexc(sym, tf, n):
@@ -561,9 +561,9 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
                          f"{'🟢 Bullish' if bull else '🔴 Bearish'} {typ} · {label} Q{q + 1} {'low' if bull else 'high'} (live)\n"
                          f"{split_names(cur[which], prv[which], not bull, names)}\n"
                          f"{names[0]} {'below' if bull else 'above'} True Open {true_open:g}")
-                # the swing candle itself never confirms; later candles do
-                if moved and i > e["sw"]:
-                    for j in range(e["sw"] + 1, i + 1):
+                # the swing candle can confirm too, if its body closes through the level
+                if moved:
+                    for j in range(e["sw"], i + 1):
                         check_tcisd(ts, e, j)
     return events
 
@@ -990,4 +990,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
