@@ -56,7 +56,7 @@ TCISD_LEVEL = "sequence"     # "sequence" = open of the first candle of the run,
 TCISD_BARS = 10              # max candles after the swing for the confirming close (0 = no limit)
 
 # ── noise filters (True / False) ──
-FILTER_TCISD_TRUE_OPEN = True    # TCISD level AND confirming close below True Open (bullish) / above it (bearish)
+FILTER_TCISD_TRUE_OPEN = False   # TCISD level below True Open (bullish) / above it (bearish)
 FILTER_DISPLACEMENT = True       # confirming body must be bigger than the average of the previous bodies
 DISPLACEMENT_BARS = 10
 FILTER_HTF_ALIGN = False         # needs a live SMT in the same direction on a higher cycle
@@ -466,9 +466,11 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
                 return f"quarter Q{e['q']}"
             if FILTER_ONE_PER_QUARTER and q_start in fired:
                 return "already one signal this quarter"
-            if FILTER_TCISD_TRUE_OPEN:
-                if true_open is None or not all((v < true_open) if bull else (v > true_open) for v in (e["level"], c)):
-                    return "TCISD / close on the wrong side of True Open"
+            if FILTER_TCISD_TRUE_OPEN:     # only the TCISD level counts, the confirming close may go through True Open
+                if true_open is None:
+                    return "no True Open"
+                if not ((e["level"] < true_open) if bull else (e["level"] > true_open)):
+                    return f"TCISD {e['level']:g} on the wrong side of True Open {true_open:g}"
             if FILTER_DISPLACEMENT:
                 prev = [abs(b[3] - b[0]) for b in bars[max(0, i - DISPLACEMENT_BARS):i]]
                 if prev and abs(c - bars[i][0]) <= sum(prev) / len(prev):
@@ -1132,6 +1134,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 
 
