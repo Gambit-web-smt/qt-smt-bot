@@ -108,14 +108,14 @@ SETS = {
     ],
     # "fast" = near real-time perpetuals, used on small candles (Week / Day / Session)
     # "src"  = long history, used by Month / Quarter / Quad and as backup if "fast" fails
-    "Set 2": [   # indices: Yahoo is the main source, Hyperliquid only if Yahoo fails
-        {"name": "NDX", "src": [("yahoo", "NQ=F"), ("yahoo", "^NDX"), ("hyperliquid", "xyz:XYZ100")]},
-        {"name": "SPX", "src": [("yahoo", "ES=F"), ("yahoo", "^GSPC"), ("hyperliquid", "xyz:SP500")]},
-        {"name": "DJI", "src": [("yahoo", "YM=F"), ("yahoo", "^DJI")]},
+    "Set 2": [   # indices: MEXC perpetuals are the main source, Yahoo futures only if MEXC fails
+        {"name": "NAS100", "src": [("mexc", "NAS100_USDT"), ("yahoo", "NQ=F")]},
+        {"name": "SPX500", "src": [("mexc", "SPX500_USDT"), ("yahoo", "ES=F")]},
+        {"name": "US30", "src": [("mexc", "US30_USDT"), ("yahoo", "YM=F")]},
     ],
-    "Set 3": [   # metals: Twelve Data (spot) is the main source, Yahoo futures only if it fails
-        {"name": "XAUUSD", "src": [("twelve", "XAU/USD"), ("yahoo", "GC=F")]},
-        {"name": "XAGUSD", "src": [("twelve", "XAG/USD"), ("yahoo", "SI=F")]},
+    "Set 3": [   # metals: OKX perpetuals are the main source, Yahoo futures only if OKX fails
+        {"name": "XAUUSD", "src": [("okx", "XAU-USDT-SWAP"), ("yahoo", "GC=F")]},
+        {"name": "XAGUSD", "src": [("okx", "XAG-USDT-SWAP"), ("yahoo", "SI=F")]},
     ],
 }
 # ═══════════════════════════════════════════════════════════════════════════════════
@@ -191,7 +191,7 @@ def f_bybit(sym, tf, n):
 
 
 def f_okx(inst, tf, n):
-    bar = {1: "1m", 5: "5m", 15: "15m", 30: "30m", 60: "1H", 240: "4H", 1440: "1D"}[tf]
+    bar = {1: "1m", 5: "5m", 15: "15m", 30: "30m", 60: "1H", 240: "4H", 1440: "1Dutc"}[tf]
     out, after = {}, None
     for ep, lim in (("candles", 300), ("history-candles", 100)):
         while len(out) < n:
@@ -418,8 +418,7 @@ def f_mexc(sym, tf, n):
         if not k.get("time"):
             break
         for t, o, h, l, c in zip(k["time"], k["open"], k["high"], k["low"], k["close"]):
-            if not sym.startswith("US") or market_open(int(t) * 1000):      # crypto trades 24/7, the US indices do not
-                out[int(t) * 1000] = (float(o), float(h), float(l), float(c))
+            out[int(t) * 1000] = (float(o), float(h), float(l), float(c))
         end = start - 1
         time.sleep(0.15)
     return out
@@ -948,6 +947,8 @@ def get_candles(asset, ctf, n_bars):
     """n_bars candles of candle size ctf for one asset: fetched directly, or built from 1H / 1D candles"""
     base, kind, mult = {240: (60, "4h", 4), 10080: (1440, "1w", 7), 43200: (1440, "1m", 31)}.get(ctf, (ctf, None, 1))
     crypto = [p for p, s in asset.get("fast", []) if p in ("hyperliquid", "mexc") and not s.startswith("xyz:")]
+    if ctf == 240 and not crypto and asset["src"][0][0] in ("mexc", "okx"):
+        base, kind, mult = 60, "4hu", 4          # perpetuals: 00:00 UTC 4H candles, like their own chart
     if ctf == 240 and crypto:
         if crypto[0] == "hyperliquid":
             base, kind, mult = 240, None, 1      # native 4H candles (00:00 UTC), same as the TradingView chart
@@ -1283,6 +1284,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 
 
