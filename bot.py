@@ -15,7 +15,9 @@ Secrets (set in GitHub -> Settings -> Secrets and variables -> Actions):
   TELEGRAM_BOT_TOKEN   required
   TELEGRAM_CHAT_ID     required
   DISCORD_WEBHOOK      optional (Discord channel webhook URL, alerts are also sent there)
-  TWELVE_DATA_KEY      optional (free twelvedata.com API key, backup source for indices / metals)
+  TWELVE_DATA_KEY      optional (free twelvedata.com API key, main source for metals)
+  CAPITAL_API_KEY / CAPITAL_EMAIL / CAPITAL_PASSWORD   optional (Capital.com candles for US100 / US500 / US30 / GOLD / SILVER)
+  CAPITAL_DEMO         optional, set to 1 to use the Capital.com demo server
 
 Command line:
   python bot.py              normal run
@@ -64,9 +66,12 @@ HTF_PARENTS = {"Session": ("Day", "Week"), "Day": ("Week",), "Week": ("Month",),
                "Quarter": ("Year",), "Year": ("Quad",)}
 FILTER_ONE_PER_QUARTER = True    # only the first confirmed signal per set + cycle + quarter
 FILTER_QUARTERS = True
-ALLOWED_QUARTERS = (3, 4)        # SMT in Q3 (vs Q2) and in Q4 (vs Q3)
+ALLOWED_QUARTERS = (3, 4)        # quarter where the SMT forms: Q3 (vs Q2) or Q4 (vs Q3)
 LOG_SIGNALS = True               # write every signal (sent AND filtered) and its result to signals.csv
 TARGET_SD = -3.5                   # the result is "tp" when this SD level is hit before the SMT extreme ("sl")
+MAX_ALERT_DELAY_CANDLES = 2     # no alert when the confirming candle closed more than this many candles ago (late run)
+MAX_DELAY_BY_SET = {"Set 2": 4}  # Yahoo futures data can lag, so the indices get more room
+TRACK_HOURS = 24                 # mae / max_sd keep being tracked this long after the signal
 RECORDS = {}                     # confirmations found in this run
 BIAS = {}                        # (set, cycle) -> [(candle close time, sides with a live SMT)], filled every run
 INVALIDATE_BY_CLOSE = True   # False = a wick beyond the SMT extreme invalidates it
@@ -92,24 +97,25 @@ SEND_BULLISH = True          # low swept by some assets, not all
 
 # Each asset lists data sources in order; the first one that works is used.
 #   coinbase = Coinbase spot (USD)         okx   = OKX swap           bybit = Bybit USDT perpetual (blocked on many US servers)
-#   twelve   = Twelve Data (needs TWELVE_DATA_KEY, free = 800 calls/day, so keep it as a BACKUP only)
+#   capital  = Capital.com REST API (needs the 3 CAPITAL_* secrets; candles 5m / 15m / 1H, 4H is built from 1H)
+#   twelve   = Twelve Data (needs TWELVE_DATA_KEY, free = 8 calls/min and 800/day; 15m / 4H / 1D are cached in state.json)
 #   yahoo    = Yahoo Finance (NQ=F / ES=F / YM=F futures trade ~23h a day, unlike the cash indices ^NDX etc.)
 SETS = {
     "Set 1": [
-        {"name": "BTCUSD", "fast": [("hyperliquid", "BTC")], "src": [("coinbase", "BTC-USD"), ("okx", "BTC-USDT-SWAP"), ("bybit", "BTCUSDT")]},
-        {"name": "ETHUSD", "fast": [("hyperliquid", "ETH")], "src": [("coinbase", "ETH-USD"), ("okx", "ETH-USDT-SWAP"), ("bybit", "ETHUSDT")]},
-        {"name": "XRPUSD", "fast": [("hyperliquid", "XRP")], "src": [("coinbase", "XRP-USD"), ("okx", "XRP-USDT-SWAP"), ("bybit", "XRPUSDT")]},
+        {"name": "BTCUSD", "fast": [("mexc", "BTC_USDT"), ("hyperliquid", "BTC")], "src": [("mexc", "BTC_USDT"), ("coinbase", "BTC-USD"), ("okx", "BTC-USDT-SWAP"), ("bybit", "BTCUSDT")]},
+        {"name": "ETHUSD", "fast": [("mexc", "ETH_USDT"), ("hyperliquid", "ETH")], "src": [("mexc", "ETH_USDT"), ("coinbase", "ETH-USD"), ("okx", "ETH-USDT-SWAP"), ("bybit", "ETHUSDT")]},
+        {"name": "XRPUSD", "fast": [("mexc", "XRP_USDT"), ("hyperliquid", "XRP")], "src": [("mexc", "XRP_USDT"), ("coinbase", "XRP-USD"), ("okx", "XRP-USDT-SWAP"), ("bybit", "XRPUSDT")]},
     ],
     # "fast" = near real-time perpetuals, used on small candles (Week / Day / Session)
     # "src"  = long history, used by Month / Quarter / Quad and as backup if "fast" fails
-    "Set 2": [
-        {"name": "NDX", "fast": [("hyperliquid", "xyz:XYZ100")], "src": [("yahoo", "NQ=F"), ("yahoo", "^NDX")]},
-        {"name": "SPX", "fast": [("hyperliquid", "xyz:SP500")], "src": [("yahoo", "ES=F"), ("yahoo", "^GSPC")]},
-        {"name": "DJI", "fast": [("mexc", "US30_USDT")], "src": [("yahoo", "YM=F"), ("yahoo", "^DJI")]},
+    "Set 2": [   # indices: Yahoo is the main source, Hyperliquid only if Yahoo fails
+        {"name": "NDX", "src": [("yahoo", "NQ=F"), ("yahoo", "^NDX"), ("hyperliquid", "xyz:XYZ100")]},
+        {"name": "SPX", "src": [("yahoo", "ES=F"), ("yahoo", "^GSPC"), ("hyperliquid", "xyz:SP500")]},
+        {"name": "DJI", "src": [("yahoo", "YM=F"), ("yahoo", "^DJI")]},
     ],
-    "Set 3": [
-        {"name": "XAUUSD", "fast": [("hyperliquid", "xyz:GOLD")], "src": [("yahoo", "GC=F"), ("twelve", "XAU/USD")]},
-        {"name": "XAGUSD", "fast": [("hyperliquid", "xyz:SILVER")], "src": [("yahoo", "SI=F"), ("twelve", "XAG/USD")]},
+    "Set 3": [   # metals: Twelve Data (spot) is the main source, Yahoo futures only if it fails
+        {"name": "XAUUSD", "src": [("twelve", "XAU/USD"), ("yahoo", "GC=F")]},
+        {"name": "XAGUSD", "src": [("twelve", "XAG/USD"), ("yahoo", "SI=F")]},
     ],
 }
 # ═══════════════════════════════════════════════════════════════════════════════════
@@ -229,7 +235,50 @@ def f_coinbase(prod, tf, n):
     return out
 
 
+TWELVE_CACHE = {}      # 15m / 4H / 1D candles, saved inside state.json between runs
+_twelve_run = {}       # 5m candles, reused within one run
+
+
 def f_twelve(sym, tf, n):
+    """5m, 15m, 4H and 1D are downloaded directly; 1H is built from 15m to stay under 800 calls/day"""
+    if tf == 5:
+        if sym not in _twelve_run:
+            _twelve_run[sym] = _twelve_get(sym, 5, 1500)
+        return _twelve_run[sym]
+    if tf == 60:
+        d, out = f_twelve(sym, 15, 1500), {}
+        for ts in sorted(d):
+            o, h, l, c = d[ts]
+            k = ts - ts % 3_600_000
+            if k in out:
+                po, ph, pl, _ = out[k]
+                out[k] = (po, max(ph, h), min(pl, l), c)
+            else:
+                out[k] = (o, h, l, c)
+        return out
+    if tf not in (15, 240, 1440):
+        return _twelve_get(sym, tf, n)
+    now = time.time()
+    key = f"{sym}|{tf}"
+    hit = TWELVE_CACHE.get(key)
+    if not hit or "next" not in hit or (now >= hit["next"] and market_open(now * 1000)):
+        d = _twelve_get(sym, tf, 1500)
+        # keep closed candles only, a half-formed one must not look closed later
+        closed = sorted((ts, v) for ts, v in d.items() if ts + tf * 60_000 <= now * 1000)
+        due = closed[-1][0] / 1000 + 2 * tf * 60 + 30 if closed else 0   # when the next candle has closed
+        retry = {15: 290, 240: 3600, 1440: 43200}[tf]                    # if it is late
+        hit = TWELVE_CACHE[key] = {
+            "next": due if due > now else now + retry,
+            "rows": ";".join(f"{ts},{o},{h},{l},{c}" for ts, (o, h, l, c) in closed),
+        }
+    out = {}
+    for row in filter(None, hit["rows"].split(";")):
+        ts, o, h, l, c = row.split(",")
+        out[int(ts)] = (float(o), float(h), float(l), float(c))
+    return out
+
+
+def _twelve_get(sym, tf, n):
     key = os.environ.get("TWELVE_DATA_KEY", "").strip()
     if not key:
         raise RuntimeError("twelve: no TWELVE_DATA_KEY secret")
@@ -280,7 +329,7 @@ def market_open(ts_ms):
 
 
 def f_hyperliquid(sym, tf, n):
-    iv = {1: "1m", 5: "5m", 15: "15m", 60: "1h", 240: "4h"}[tf]
+    iv = {1: "1m", 5: "5m", 15: "15m", 60: "1h", 240: "4h", 1440: "1d"}[tf]
     now = int(time.time() * 1000)
     rows = http_json("https://api.hyperliquid.xyz/info", {"Content-Type": "application/json"},
                      {"type": "candleSnapshot", "req": {"coin": sym, "interval": iv,
@@ -289,8 +338,74 @@ def f_hyperliquid(sym, tf, n):
             for r in rows if not sym.startswith("xyz:") or market_open(int(r["t"]))}
 
 
+CAPITAL_PRICE = "bid"            # "bid", "ask" or "mid" - the broker chart is drawn on bid
+_cap = {}
+
+
+def _capital_call(method, path, body=None, auth=None):
+    base = ("https://demo-api-capital.backend-capital.com" if os.environ.get("CAPITAL_DEMO", "").strip() in ("1", "true")
+            else "https://api-capital.backend-capital.com")
+    key = os.environ.get("CAPITAL_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError("capital: no CAPITAL_API_KEY secret")
+    h = {"X-CAP-API-KEY": key, "Content-Type": "application/json", "User-Agent": "qt-smt-bot"}
+    h.update(auth or {})
+    req = urllib.request.Request(base + path, data=json.dumps(body).encode() if body is not None else None,
+                                 headers=h, method=method)
+    with urllib.request.urlopen(req, timeout=25) as r:
+        return json.loads(r.read().decode() or "{}"), r.headers
+
+
+def _capital_login():
+    email, pw = os.environ.get("CAPITAL_EMAIL", "").strip(), os.environ.get("CAPITAL_PASSWORD", "")
+    if not email or not pw:
+        raise RuntimeError("capital: no CAPITAL_EMAIL / CAPITAL_PASSWORD secret")
+    _, hd = _capital_call("POST", "/api/v1/session", {"identifier": email, "password": pw, "encryptedPassword": False})
+    _cap["auth"] = {"CST": hd["CST"], "X-SECURITY-TOKEN": hd["X-SECURITY-TOKEN"]}
+
+
+def f_capital(sym, tf, n):
+    res = {5: "MINUTE_5", 15: "MINUTE_15", 60: "HOUR"}.get(tf)
+    if not res:
+        raise RuntimeError("capital: only 5m / 15m / 1H candles are used")
+    if "auth" not in _cap:
+        _capital_login()
+    out, end = {}, datetime.now(timezone.utc)
+    for _ in range(8):                                   # max 1000 candles per request, walk backwards
+        start = end - timedelta(minutes=tf * 1000)
+        q = (f"/api/v1/prices/{urllib.parse.quote(sym)}?resolution={res}&max=1000"
+             f"&from={start:%Y-%m-%dT%H:%M:%S}&to={end:%Y-%m-%dT%H:%M:%S}")
+        try:
+            d, _ = _capital_call("GET", q, auth=_cap["auth"])
+        except urllib.error.HTTPError as e:
+            if e.code != 401:
+                raise
+            _capital_login()                             # session lives 10 minutes: log in again once
+            d, _ = _capital_call("GET", q, auth=_cap["auth"])
+        rows = d.get("prices", [])
+        if not rows:
+            break
+        for r in rows:
+            ts = int(datetime.strptime(r["snapshotTimeUTC"][:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp() * 1000)
+            def px(k):
+                v = r[k]
+                return (v["bid"] + v["ask"]) / 2 if CAPITAL_PRICE == "mid" else v[CAPITAL_PRICE]
+            out[ts] = (px("openPrice"), px("highPrice"), px("lowPrice"), px("closePrice"))
+        if len(out) >= n:
+            break
+        end = start
+    return out
+
+
 def f_mexc(sym, tf, n):
-    iv = {1: "Min1", 5: "Min5", 15: "Min15"}[tf]
+    if tf == 1440:      # built from 4H so the day starts at 00:00 UTC
+        days = {}
+        for ts, (o, h, l, c) in sorted(f_mexc(sym, 240, n * 6).items()):
+            k = ts - ts % 86_400_000
+            b = days.get(k)
+            days[k] = (o, h, l, c) if b is None else (b[0], max(b[1], h), min(b[2], l), c)
+        return days
+    iv = {1: "Min1", 5: "Min5", 15: "Min15", 30: "Min30", 60: "Min60", 240: "Hour4"}[tf]
     end = int(time.time())
     first = end - n * tf * 60
     out = {}
@@ -303,21 +418,24 @@ def f_mexc(sym, tf, n):
         if not k.get("time"):
             break
         for t, o, h, l, c in zip(k["time"], k["open"], k["high"], k["low"], k["close"]):
-            if market_open(int(t) * 1000):
+            if not sym.startswith("US") or market_open(int(t) * 1000):      # crypto trades 24/7, the US indices do not
                 out[int(t) * 1000] = (float(o), float(h), float(l), float(c))
         end = start - 1
         time.sleep(0.15)
     return out
 
 
-PROVIDERS = {"hyperliquid": f_hyperliquid, "mexc": f_mexc, "bybit": f_bybit, "okx": f_okx, "coinbase": f_coinbase, "twelve": f_twelve, "yahoo": f_yahoo}
+PROVIDERS = {"capital": f_capital, "hyperliquid": f_hyperliquid, "mexc": f_mexc, "bybit": f_bybit, "okx": f_okx, "coinbase": f_coinbase, "twelve": f_twelve, "yahoo": f_yahoo}
 
 
-def fetch_asset(asset, n_bars, tf):
+def fetch_asset(asset, n_bars, tf, use_fast=True):
     """try each source in order; returns (candles, source_name) or (None, last_error)"""
     err = "no source"
     # crypto on Hyperliquid also serves 1H / 4H; "xyz:" markets only the small candles
-    fast = [(p, s) for p, s in asset.get("fast", []) if tf <= 15 or (tf <= 240 and p == "hyperliquid" and not s.startswith("xyz:"))]
+    # "xyz:" indices (NDX / SPX) also serve 1H and 1D here; 4H, 1W and 1M are built from those, Yahoo is the backup
+    def hl_ok(p, s):
+        return p == "hyperliquid" and ((tf <= 240 and not s.startswith("xyz:")) or (tf in (60, 1440) and s.startswith("xyz:")))
+    fast = [(p, s) for p, s in asset.get("fast", []) if use_fast and (tf <= 15 or hl_ok(p, s) or p == "mexc" or (p == "capital" and tf == 60))]
     for prov, sym in fast + asset["src"]:
         try:
             data = PROVIDERS[prov](sym, tf, n_bars)
@@ -333,13 +451,13 @@ def fetch_asset(asset, n_bars, tf):
 _base_cache = {}
 
 
-def fetch_cached(asset, n, base):
+def fetch_cached(asset, n, base, use_fast=True):
     """fetch_asset, but a bigger download of the same asset + candle size is reused within one run"""
-    k = (asset["name"], base)
+    k = (asset["name"], base, use_fast)
     hit = _base_cache.get(k)
     if hit and hit[2] >= n:
         return hit[0], hit[1]
-    d, src = fetch_asset(asset, n, base)
+    d, src = fetch_asset(asset, n, base, use_fast)
     if d is not None:
         _base_cache[k] = (d, src, n)
     return d, src
@@ -493,11 +611,11 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
             target = e["level"] + (stop - e["level"]) * TARGET_SD
             missed = not (stop < entry < target) if e["bull"] else not (target < entry < stop)
             RECORDS.setdefault(rid, {
-                "id": rid, "known_ms": bar_end(ts, tf), "tf": tf, "set": set_name, "asset": names[0], "cycle": cyc,
+                "id": rid, "known_ms": bar_end(ts, tf), "confirm_ms": bar_end(bar_ts[i], tf), "tf": tf, "set": set_name, "asset": names[0], "cycle": cyc,
                 "quarter": e["q"], "side": "bull" if e["bull"] else "bear", "status": "filtered" if why else "signal",
                 "reason": why or "", "late_candles": len(bars) - 1 - i, "tcisd": f"{e['level']:g}",
                 "entry": f"{entry:g}", "stop": f"{stop:g}", "target": f"{target:g}",
-                "result": "missed" if missed else "open", "result_ms": ""})
+                "result": "missed" if missed else "open", "result_ms": "", "mae": "", "max_sd": ""})
 
         def check_tcisd(ts, e, i):
             """confirm on a close through the level, within TCISD_BARS of the swing"""
@@ -815,6 +933,8 @@ def resample(data, kind):
         if kind == "4h":
             t = datetime.fromtimestamp(ts / 1000, tz=NY)
             key = ts - ((t.hour * 60 + t.minute + 360) % 240) * 60_000
+        elif kind == "4hu":                           # 4H candles at 00:00 / 04:00 ... UTC, like a crypto chart
+            key = ts - ts % 14_400_000
         else:
             d = datetime.fromtimestamp(ts / 1000, tz=timezone.utc).date()
             d = d - timedelta(days=d.weekday()) if kind == "1w" else d.replace(day=1)
@@ -827,9 +947,18 @@ def resample(data, kind):
 def get_candles(asset, ctf, n_bars):
     """n_bars candles of candle size ctf for one asset: fetched directly, or built from 1H / 1D candles"""
     base, kind, mult = {240: (60, "4h", 4), 10080: (1440, "1w", 7), 43200: (1440, "1m", 31)}.get(ctf, (ctf, None, 1))
-    if ctf == 240 and any(p == "hyperliquid" and not s.startswith("xyz:") for p, s in asset.get("fast", [])):
-        base, kind, mult = 240, None, 1          # native 4H candles (00:00 UTC), same as the TradingView chart
-    d, src = fetch_cached(asset, n_bars * mult + 10, base)
+    crypto = [p for p, s in asset.get("fast", []) if p in ("hyperliquid", "mexc") and not s.startswith("xyz:")]
+    if ctf == 240 and crypto:
+        if crypto[0] == "hyperliquid":
+            base, kind, mult = 240, None, 1      # native 4H candles (00:00 UTC), same as the TradingView chart
+        else:
+            base, kind, mult = 60, "4hu", 4      # MEXC: build the same 00:00 UTC 4H candles from 1H
+    if ctf == 240 and asset["src"][0][0] == "twelve":
+        d, src = fetch_cached(asset, n_bars + 10, 240)       # native 4H candles
+        if d is not None:
+            return d, src                                    # if it fails: build from 1H below
+    # Quad (monthly) needs years of history, more than Hyperliquid has for the indices: Yahoo only
+    d, src = fetch_cached(asset, n_bars * mult + 10, base, use_fast=ctf != 43200)
     if d is None:
         return None, src
     return (resample(d, kind) if kind else d), src
@@ -975,8 +1104,8 @@ def demo_chart():
 
 
 # ───────────────────────────── SIGNAL LOG ─────────────────────────────
-CSV_FIELDS = ["id", "time_ny", "known_ms", "tf", "set", "asset", "cycle", "quarter", "side", "status", "reason",
-              "late_candles", "tcisd", "entry", "stop", "target", "result", "result_ms"]
+CSV_FIELDS = ["id", "time_ny", "known_ms", "confirm_ms", "tf", "set", "asset", "cycle", "quarter", "side", "status", "reason",
+              "late_candles", "tcisd", "entry", "stop", "target", "result", "result_ms", "mae", "max_sd"]
 
 
 def load_signals():
@@ -995,26 +1124,32 @@ def set_alert_entry(r, data, sent_ms):
 
 
 def update_results(rows, prices, now_ms):
-    """open rows: which was touched first on later CLOSED candles? both in one candle counts as "sl" (worst case)"""
+    """open rows: which was touched first on later CLOSED candles? both in one candle counts as "sl" (worst case).
+    mae = how far beyond the stop price went, max_sd = how far toward the target (both in SD units = |TCISD - stop|)"""
     for r in rows.values():
         tf = int(r["tf"])
         data = prices.get((r["set"], tf))
-        if r["result"] != "open" or not data:
+        if r["result"] in ("missed", "skipped", "unknown") or not data:
             continue
         bull, stop, target = r["side"] == "bull", float(r["stop"]), float(r["target"])
-        start = int(r["known_ms"])
-        if min(data) > start:             # history no longer reaches back to the signal
+        tcisd, start = float(r["tcisd"]), int(r["known_ms"])
+        unit = abs(tcisd - stop) or 1.0
+        if r["result"] == "open" and min(data) > start:      # history no longer reaches back to the signal
             r["result"] = "unknown"
             continue
+        mae, mfe = float(r.get("mae") or 0), float(r.get("max_sd") or 0)
         for ts in sorted(data):
-            if ts < start or bar_end(ts, tf) > now_ms:
+            if ts < start or bar_end(ts, tf) > now_ms or ts > start + TRACK_HOURS * 3600_000:
                 continue
             _, h, l, _ = data[ts]
-            sl = l <= stop if bull else h >= stop
-            tp = h >= target if bull else l <= target
-            if sl or tp:
-                r["result"], r["result_ms"] = "sl" if sl else "tp", str(bar_end(ts, tf))
-                break
+            mae = max(mae, (stop - l) / unit if bull else (h - stop) / unit)
+            mfe = max(mfe, (h - tcisd) / unit if bull else (tcisd - l) / unit)
+            if r["result"] == "open":
+                sl = l <= stop if bull else h >= stop
+                tp = h >= target if bull else l <= target
+                if sl or tp:
+                    r["result"], r["result_ms"] = "sl" if sl else "tp", str(bar_end(ts, tf))
+        r["mae"], r["max_sd"] = f"{mae:.2f}", f"{mfe:.2f}"
 
 
 def save_signals(rows):
@@ -1042,6 +1177,8 @@ def main():
 
     now_ms = int(time.time() * 1000)
     state = load_state()
+    TWELVE_CACHE.update(state.get("twelve", {}))
+    state["twelve"] = TWELVE_CACHE
     groups = {}                                   # candle size -> cycles that use it
     for c in CYCLES:
         tf = cycle_tf(c)
@@ -1096,6 +1233,20 @@ def main():
                 k = (c["set"], ctf)
                 need[k] = max(need.get(k, 0), CHART_BARS.get(c["cycle"], 80) + age)
         for n_sent, e in enumerate(fresh):
+            rid = e["key"].replace("|tc|", "|")
+            r = RECORDS.get(rid)
+            if r and LOG_SIGNALS:                # entry at alert time, and is the signal still worth sending?
+                set_alert_entry(r, prices[(r["set"], r["tf"])], int(time.time() * 1000))
+                delay = (int(time.time() * 1000) - int(r["confirm_ms"])) / (r["tf"] * 60_000)
+                why = ("price already beyond stop/target" if r["result"] == "missed"
+                       else f"stale: confirmed {delay:.1f} candles ago" if delay > MAX_DELAY_BY_SET.get(r["set"], MAX_ALERT_DELAY_CANDLES) else "")
+                if why:
+                    log(f"   not sent {r['set']} {r['asset']} {r['cycle']} {r['side']}: {why}")
+                    r.update(status="stale", reason=why, result="skipped")
+                    alerted[rid] = r
+                    if not dry:
+                        state["sent"][e["key"]] = now_ms         # do not retry it every run
+                    continue
             text = e["text"] + f"\n\n{stamp} NY"
             png = None
             if SEND_CHART and e.get("chart"):
@@ -1104,9 +1255,7 @@ def main():
             if send_alert(text, dry, png):
                 if not dry:
                     state["sent"][e["key"]] = now_ms
-                    r = RECORDS.get(e["key"].replace("|tc|", "|"))
                     if r:
-                        set_alert_entry(r, prices[(r["set"], r["tf"])], int(time.time() * 1000))
                         alerted[r["id"]] = r
             else:
                 log("send failed - this and the remaining events stay unsent and will be retried next run")
@@ -1134,6 +1283,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 
 
