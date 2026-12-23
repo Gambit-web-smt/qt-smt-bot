@@ -328,6 +328,15 @@ def market_open(ts_ms):
     return not (h == 17 or wd == 5 or (wd == 4 and h >= 17) or (wd == 6 and h < 18))
 
 
+WEEKEND_OFF = ("Set 2", "Set 3")   # no alerts and no candles for these from Fri 17:00 to Sun 18:00 NY
+
+
+def is_weekend(ts_ms):
+    t = datetime.fromtimestamp(ts_ms / 1000, tz=NY)
+    wd, h = t.weekday(), t.hour                      # Monday = 0
+    return wd == 5 or (wd == 4 and h >= 17) or (wd == 6 and h < 18)
+
+
 def f_hyperliquid(sym, tf, n):
     iv = {1: "1m", 5: "5m", 15: "15m", 60: "1h", 240: "4h", 1440: "1d"}[tf]
     now = int(time.time() * 1000)
@@ -962,6 +971,8 @@ def get_candles(asset, ctf, n_bars):
     d, src = fetch_cached(asset, n_bars * mult + 10, base, use_fast=ctf != 43200)
     if d is None:
         return None, src
+    if any(asset in SETS[s] for s in WEEKEND_OFF):
+        d = {t: v for t, v in d.items() if not is_weekend(t)}
     return (resample(d, kind) if kind else d), src
 
 
@@ -1199,6 +1210,9 @@ def main():
         days = max(HIST_DAYS[c] for c in cycles) + 1
         n_bars = min(int(days * 1440 / tf), 20000)
         for set_name in ENABLED_SETS:
+            if set_name in WEEKEND_OFF and is_weekend(now_ms):
+                log(f"   {set_name} ({tf_name(tf)}) off for the weekend")
+                continue
             assets = SETS[set_name]
             data, ok = [], True
             for a in assets:
