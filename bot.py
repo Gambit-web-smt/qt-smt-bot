@@ -43,7 +43,7 @@ TIMEFRAME_MIN = 5            # candle size used for the analysis: 1, 5, 15, 30, 
 CYCLES = ["Quad", "Year", "Quarter", "Month", "Week", "Day"]   # Session is off; add "Session" or "Micro" to get the small cycles back
 MIN_BARS_PER_QUARTER = 3     # skip a cycle if one quarter has fewer candles than this
 MONTH_WEEKS_ON_4H = True     # on 4H, the Week cycle uses month weeks 1-4 as Q1-Q4
-QUAD_ANCHOR = 2024           # year that is Q1 of the 4-year cycle
+QUAD_ANCHOR = 2023           # year that is Q1 of the 4-year cycle
 LOOKBACK_MIN = 180           # only report SMT that formed within the last N minutes
 # Candle size (minutes) used to analyse each cycle: SMT, True Open, swing and TCISD confirmation all use these candles.
 # 5, 15, 60 (1H), 240 (4H), 1440 (1D), 10080 (1W), 43200 (1M). Cycles not listed use TIMEFRAME_MIN.
@@ -64,7 +64,7 @@ DISPLACEMENT_BARS = 10
 FILTER_HTF_ALIGN = False         # needs a live SMT in the same direction on a higher cycle
 HTF_PARENTS = {"Session": ("Day", "Week"), "Day": ("Week",), "Week": ("Month",), "Month": ("Quarter",),
                "Quarter": ("Year",), "Year": ("Quad",)}
-FILTER_ONE_PER_QUARTER = True    # only the first confirmed signal per set + cycle + quarter
+FILTER_ONE_PER_QUARTER = False   # only the first confirmed signal per set + cycle + quarter
 FILTER_QUARTERS = False
 ALLOWED_QUARTERS = (1, 2, 3, 4)  # only used when FILTER_QUARTERS = True, e.g. (3, 4) = SMT in Q3 (vs Q2) and in Q4 (vs Q3)
 # ── MMXM (Market Maker Model), checked on every SMT + TCISD confirmation ──
@@ -76,6 +76,14 @@ MMXM_TAG = True                  # show the MMXM check in the alert and in signa
 MMXM_REQUIRE_PD = True           # True = the confirming close must be in discount (buy) / premium (sell) of the dealing range
 MMXM_REQUIRE_FVG = True          # True = the reversal leg must have left a fair value gap in the signal direction
 FILTER_MMXM = True               # True = only send signals where the MMXM check is valid
+# ── MMXM full model (PD array, ERL/IRL, timeframe alignment, stages) ──
+MMXM_REQUIRE_HTF_PDA = True      # part of the MMXM check: the reversal (terminus) must tap a higher-timeframe PD array
+SEND_MMXM_STAGES = True          # extra alerts: MSS, 1st / 2nd re-accumulation (re-distribution), reprice to O.C.
+MM_HTF = {1: 15, 5: 60, 15: 240, 60: 1440, 240: 10080, 1440: 43200, 10080: 43200}   # entry candle -> PD array candle
+MM_LOOKBACK = 200                # candles searched for the model
+MM_OC_LEN = 20                   # candles before the O.C. extreme that form the original consolidation
+MM_PIVOT = 3                     # swing strength (candles on each side)
+HTF_DATA = {}                    # (set, candle size) -> higher-timeframe candles of the reference asset
 LOG_SIGNALS = True               # write every signal (sent AND filtered) and its result to signals.csv
 TARGET_SD = -3.5                   # the result is "tp" when this SD level is hit before the SMT extreme ("sl")
 MAX_ALERT_DELAY_CANDLES = 2     # no alert when the confirming candle closed more than this many candles ago (late run)
@@ -458,6 +466,159 @@ def quarter_index(ts_ms, cyc):
     return q
 
 
+# ───────────────────────────── MMXM MODEL ─────────────────────────────
+def _flip(b):
+    """mirror a candle, so the sell model can reuse the buy model logic"""
+    return (-b[0], -b[2], -b[1], -b[3])
+
+
+def _pivot(x, i, p, high):
+    if i - p < 0 or i + p >= len(x):
+        return False
+    w = x[i - p:i + p + 1]
+    return x[i] == (max(w) if high else min(w))
+
+
+def htf_pda(htf, htf_tf, t_ms, low, bull):
+    """discount (buy) / premium (sell) PD arrays of the higher timeframe tapped by the terminus candle.
+    Only higher-timeframe candles already CLOSED when the terminus opened are used (no look-ahead)."""
+    if not htf:
+        return []
+    keys = [k for k in sorted(htf) if bar_end(k, htf_tf) <= t_ms][-200:]
+    b = [htf[k] if bull else _flip(htf[k]) for k in keys]
+    n = len(b)
+    if n < 10:
+        return []
+    low = low if bull else -low
+    H, L, C = [x[1] for x in b], [x[2] for x in b], [x[3] for x in b]
+    avg = sum(h - l for h, l in zip(H[-50:], L[-50:])) / len(H[-50:])
+    hits = []
+
+    def add(name, lo, hi):
+        lo, hi = (lo, hi) if bull else (-hi, -lo)
+        hits.append((name, lo, hi))
+
+    for j in range(2, n):
+        if L[j] <= H[j - 2]:
+            continue
+        if min(C[j:]) >= H[j - 2] and H[j - 2] <= low <= L[j]:
+            add("FVG", H[j - 2], L[j])
+        k = j - 2                                                  # order block = opposing candle before the gap
+        if b[k][3] < b[k][0] and min(C[k + 1:]) >= L[k] and L[k] <= low <= H[k]:
+            add("OB", L[k], H[k])
+    lows = []
+    for j in range(2, n - 2):
+        if _pivot(L, j, 2, False) and min(L[j + 1:]) >= L[j]:      # still untouched = external liquidity
+            lows.append(L[j])
+    for x in lows:
+        if low < x:
+            eq = any(y != x and abs(y - x) <= 0.1 * avg for y in lows)
+            add("EQL/EQH" if eq else "old low" if bull else "old high", x, x)
+    return hits[-3:]
+
+
+def mm_model(bars, ts, htf, htf_tf, bull):
+    """Market Maker Buy (bull) / Sell model on the closed candles `bars`. None = no model."""
+    b = bars if bull else [_flip(x) for x in bars]
+    n = len(b)
+    p = MM_PIVOT
+    w0 = max(0, n - MM_LOOKBACK)
+    if n - w0 < 30:
+        return None
+    O, H, L, C = ([x[k] for x in b] for k in range(4))
+    t = min(range(w0, n), key=lambda i: (L[i], -i))                # terminus / smart money reversal
+    h = max(range(w0, t + 1), key=lambda i: H[i])                  # original consolidation extreme
+    if t - h < 2 * p + 2:
+        return None
+    och, ocl = H[h], min(L[max(w0, h - MM_OC_LEN):h + 1])
+    rng = och - L[t]
+    if rng <= 0 or not any(C[i] < ocl for i in range(h + 1, t + 1)):
+        return None
+    ph = [i for i in range(h + 1, t) if _pivot(H, i, p, True) and H[i] < och]
+    if not ph:
+        return None
+    ret = [i for i in ph if H[i] >= ocl]                           # return to the O.C.
+    red = []
+    for i in ph:                                                   # re-distributions: lower highs under the O.C.
+        if H[i] < ocl and (not red or H[i] < H[red[-1]]):
+            red.append(i)
+    lrh = H[ph[-1]]                                                # high of the lowest re-distribution
+    mss = next((i for i in range(t + 1, n) if C[i] > lrh), None)
+    ssl = next((L[i] for i in range(t - 1, w0, -1) if _pivot(L, i, p, False) and L[i] > L[t]), None)
+
+    lrb, reacc = None, []
+    for i in range(t + 1, n - p):
+        if not _pivot(L, i, p, False) or L[i] <= L[t]:
+            continue
+        if mss is None or i < mss:
+            lrb = lrb if lrb is not None else i
+        elif len(reacc) < 2 and (not reacc or (L[i] > L[reacc[-1]] and max(H[reacc[-1]:i]) > max(H[mss:reacc[-1] + 1]))):
+            reacc.append(i)
+    oc_hit = next((i for i in range(t + 1, n) if H[i] >= och), None)
+
+    zones = []                                                     # up-close candle of each re-distribution high
+    for i in ph:
+        k = next((k for k in range(i, max(h, i - 5), -1) if C[k] > O[k]), None)
+        if k is not None:
+            zones.append((L[k], H[k]))
+    fvg = None                                                     # latest open gap of the right side
+    for j in range(n - 1, t + 1, -1):
+        if L[j] > H[j - 2] and min(L[j:]) > H[j - 2]:
+            fvg = (H[j - 2], L[j])
+            break
+    trusted = bool(fvg) and any(fvg[0] <= zh and fvg[1] >= zl for zl, zh in zones)
+    irl = None                                                     # nearest internal liquidity (gap) ahead
+    for j in range(h + 2, t + 1):
+        if H[j] < L[j - 2] and max(C[j:]) < L[j - 2] and L[j - 2] > C[-1]:
+            gap = (max(H[j], C[-1]), L[j - 2])
+            if irl is None or gap[0] < irl[0]:
+                irl = gap
+
+    first = (L[reacc[0]] - L[t]) / rng if reacc else None
+    pos = first if first is not None else (max(H[t:]) - L[t]) / rng
+    expect = 1 if pos >= 0.5 else 2
+    if oc_hit is not None:
+        phase = "repriced to O.C."
+    elif reacc:
+        phase = f"re-{'accumulation' if bull else 'distribution'} {len(reacc)}"
+    elif mss is not None:
+        phase = "MSS"
+    else:
+        phase = f"low risk {'buy' if bull else 'sell'}" if lrb is not None else "smart money reversal"
+
+    def px(v):
+        return None if v is None else v if bull else -v
+
+    def zn(z):
+        return None if z is None else z if bull else (-z[1], -z[0])
+
+    events = {}                                                    # name -> candle index where it became known
+    if mss is not None:
+        events["MSS"] = mss
+    for k, i in enumerate(reacc):
+        events[f"re-{'accumulation' if bull else 'distribution'} {k + 1}"] = i + p
+    if oc_hit is not None and mss is not None:
+        events["reprice to O.C."] = oc_hit
+    return {"bull": bull, "t_ts": ts[t], "terminus": px(L[t]), "oc": px(och), "eq": px(L[t] + rng / 2), "ssl": px(ssl),
+            "mss_level": px(lrh), "mss": mss is not None, "stages_left": len(red), "return_oc": bool(ret),
+            "expect": expect, "phase": phase, "fvg": zn(fvg), "trusted": trusted, "irl": zn(irl),
+            "pos": (C[-1] - L[t]) / rng, "pda": htf_pda(htf, htf_tf, ts[t], px(L[t]), bull), "events": events}
+
+
+def mm_text(m, tf):
+    z = lambda a: f"{a[0]:g}–{a[1]:g}"
+    bull = m["bull"]
+    htf = MM_HTF.get(tf)
+    pda = ", ".join(f"{nm} {z((lo, hi))}" if lo != hi else f"{nm} {lo:g}" for nm, lo, hi in m["pda"]) or "none"
+    draw = (f"IRL {z(m['irl'])} → " if m["irl"] else "") + f"ERL {m['oc']:g}"
+    return (f"{'MMBM' if bull else 'MMSM'} · {m['phase']} · {tf_name(tf)} model\n"
+            f"{tf_name(htf) if htf else 'HTF'} PDA: {pda}\n"
+            f"Terminus {m['terminus']:g}" + (f" (ERL swept {m['ssl']:g})" if m["ssl"] is not None else "") + "\n"
+            f"MSS {m['mss_level']:g} {'✅' if m['mss'] else '⏳'} · draw {draw}\n"
+            f"Range position {m['pos']:.0%} · left side stages {m['stages_left']} · right side expect {m['expect']}"
+            + (f"\nFVG {z(m['fvg'])}{' (overlaps left side = trusted)' if m['trusted'] else ''}" if m["fvg"] else ""))
+
+
 # ───────────────────────────── SMT ENGINE ─────────────────────────────
 def upd(arr, i, v, is_high):
     if v is None:
@@ -563,10 +724,14 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
                 if (bars[k][3] < bars[k][0]) if bull else (bars[k][3] > bars[k][0]):
                     out["ob"] = (bars[k][2], bars[k][1])
                     break
+            model = mm_model(bars[:i + 1], bar_ts[:i + 1], HTF_DATA.get((set_name, tf)), MM_HTF.get(tf), bull)
+            out["model"] = model
+            no_pda = MMXM_REQUIRE_HTF_PDA and MM_HTF.get(tf) and not (model and model["pda"])
             why = ("" if swept else f"Q1 range {'low' if bull else 'high'} not swept") or ("" if disp else "no displacement") \
                 or ("" if room else "price already past the range") \
                 or ("" if out["pd"] or not MMXM_REQUIRE_PD else f"not in {'discount' if bull else 'premium'}") \
-                or ("" if out["fvg"] or not MMXM_REQUIRE_FVG else "no FVG in the reversal leg")
+                or ("" if out["fvg"] or not MMXM_REQUIRE_FVG else "no FVG in the reversal leg") \
+                or ("no HTF PD array at the reversal" if no_pda else "")
             out.update(ok=not why, why=why)
             return out
 
@@ -648,6 +813,8 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
                         if mm.get("eq") is not None:
                             mm_line += (f"\n{'Discount' if e['bull'] else 'Premium'} {'✅' if mm['pd'] else '❌'} (dealing EQ {mm['eq']:g}) · "
                                         f"FVG {z(mm['fvg'])} · OB {z(mm['ob'])} · OTE {z(mm['ote'])}")
+                        if mm.get("model"):
+                            mm_line += "\n" + mm_text(mm["model"], tf)
                     emit(ts, e["tc_key"], f"{icon} {e['name']} SMT + TCISD confirmed (live)\n{e['info']}\n{names[0]} closed through {e['level']:g}{mm_line}",
                          chart=chart)
                 e["level"] = None
@@ -768,6 +935,20 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
                     for j in range(e["sw"], i + 1):
                         check_tcisd(ts, e, j)
             hist.append((bar_end(ts, tf), {e["bull"] for e in entries if e["sent"]}))
+        # MMXM stage alerts: only models that started at a HTF PD array, only fresh events
+        if SEND_MMXM_STAGES and bars:
+            for bull in (True, False):
+                if not (SEND_BULLISH if bull else SEND_BEARISH):
+                    continue
+                m = mm_model(bars, bar_ts, HTF_DATA.get((set_name, tf)), MM_HTF.get(tf), bull)
+                if not m or not m["pda"]:
+                    continue
+                for name, j in m["events"].items():
+                    if len(bars) - 1 - j > MAX_ALERT_DELAY_CANDLES:
+                        continue
+                    events.append({"ts": bar_ts[j], "key": f"{set_name}|{tf}|mm|{bull}|{m['t_ts']}|{name}",
+                                   "parent": None, "chart": None,
+                                   "text": f"{'🔵' if bull else '🟠'} MMXM {name} · {set_name} {names[0]}\n{mm_text(m, tf)}"})
         # status for the Actions log: which SMTs are still waiting, and why
         if bars:
             for e in entries:
@@ -1222,6 +1403,11 @@ def main():
                 log(f"   {set_name} ({tf_name(tf)}) skipped (missing data)")
                 continue
             prices[(set_name, tf)] = data[0]
+            htf = MM_HTF.get(tf)
+            if htf:
+                HTF_DATA[(set_name, tf)], src = get_candles(assets[0], htf, 210)
+                if HTF_DATA[(set_name, tf)] is None:
+                    log(f"   {set_name} {tf_name(htf)} PD array data failed: {src}")
             new_events += detect_set(set_name, [a["name"] for a in assets], data, now_ms, lookback, tf, cycles)
 
     # unsent events only, oldest first
@@ -1229,6 +1415,8 @@ def main():
     # alert only on TCISD confirmation; skip one whose SMT died on that very candle
     died = {(e["parent"], e["ts"]) for e in fresh if e["parent"]}
     fresh = [e for e in fresh if e["parent"] is None and "|tc|" in e["key"] and (e["key"], e["ts"]) not in died]
+    stages = {e["key"]: e for e in new_events if "|mm|" in e["key"] and e["key"] not in state["sent"]}
+    fresh += sorted(stages.values(), key=lambda e: e["ts"])
     log(f"events in window: {len(new_events)} | new: {len(fresh)}")
 
     if fresh:
@@ -1293,6 +1481,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 
 
