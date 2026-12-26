@@ -1,0 +1,21 @@
+name: Backtest MMXM
+on:
+  workflow_dispatch:
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Run
+        shell: bash
+        run: python -u backtest_mmxm.py --bot bot_new.py --days 180 | tee result.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: backtest-result
+          path: |
+            result.txt
+            backtest_trades.csv
