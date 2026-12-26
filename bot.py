@@ -40,7 +40,7 @@ from zoneinfo import ZoneInfo
 
 # ═══════════════════════════════ SETTINGS (edit here) ═══════════════════════════════
 TIMEFRAME_MIN = 5            # candle size used for the analysis: 1, 5, 15, 30, 60 or 240
-CYCLES = ["Quad", "Year", "Quarter", "Month", "Week", "Day", "Session"]   # any of: Quad, Year, Quarter, Month, Week, Day, Session, Micro
+CYCLES = ["Quad", "Year", "Quarter", "Month", "Week", "Day"]   # Session is off; add "Session" or "Micro" to get the small cycles back
 MIN_BARS_PER_QUARTER = 3     # skip a cycle if one quarter has fewer candles than this
 MONTH_WEEKS_ON_4H = True     # on 4H, the Week cycle uses month weeks 1-4 as Q1-Q4
 QUAD_ANCHOR = 2024           # year that is Q1 of the 4-year cycle
@@ -65,17 +65,17 @@ FILTER_HTF_ALIGN = False         # needs a live SMT in the same direction on a h
 HTF_PARENTS = {"Session": ("Day", "Week"), "Day": ("Week",), "Week": ("Month",), "Month": ("Quarter",),
                "Quarter": ("Year",), "Year": ("Quad",)}
 FILTER_ONE_PER_QUARTER = True    # only the first confirmed signal per set + cycle + quarter
-FILTER_QUARTERS = True
-ALLOWED_QUARTERS = (3, 4)        # SMT in Q3 (vs Q2) and in Q4 (vs Q3)
+FILTER_QUARTERS = False
+ALLOWED_QUARTERS = (1, 2, 3, 4)  # only used when FILTER_QUARTERS = True, e.g. (3, 4) = SMT in Q3 (vs Q2) and in Q4 (vs Q3)
 # ── MMXM (Market Maker Model), checked on every SMT + TCISD confirmation ──
 #   1 original consolidation = defining range of Q1 (last 2/3 of Q1, same as the indicator's DFR) of this cycle
 #   2 liquidity engineered   = after Q1, price swept the range low (buy model) / range high (sell model)
 #   3 smart money reversal   = the confirming candle is a displacement (body bigger than the recent average)
 #   4 delivery               = price is still on the near side of the range, target = the far side of the range
 MMXM_TAG = True                  # show the MMXM check in the alert and in signals.csv
-MMXM_REQUIRE_PD = False          # True = the confirming close must be in discount (buy) / premium (sell) of the dealing range
-MMXM_REQUIRE_FVG = False         # True = the reversal leg must have left a fair value gap in the signal direction
-FILTER_MMXM = False              # True = only send signals where the MMXM check is valid
+MMXM_REQUIRE_PD = True           # True = the confirming close must be in discount (buy) / premium (sell) of the dealing range
+MMXM_REQUIRE_FVG = True          # True = the reversal leg must have left a fair value gap in the signal direction
+FILTER_MMXM = True               # True = only send signals where the MMXM check is valid
 LOG_SIGNALS = True               # write every signal (sent AND filtered) and its result to signals.csv
 TARGET_SD = -3.5                   # the result is "tp" when this SD level is hit before the SMT extreme ("sl")
 MAX_ALERT_DELAY_CANDLES = 2     # no alert when the confirming candle closed more than this many candles ago (late run)
@@ -1293,6 +1293,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 
 
