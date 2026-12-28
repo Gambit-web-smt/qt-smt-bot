@@ -1569,7 +1569,7 @@ def main():
         need, cache = {}, {}
         for e in fresh:
             c = e.get("chart")
-            ctf = CHART_TF.get(c["cycle"], c["tf"]) if c else None
+            ctf = CHART_TF.get(c["cycle"], c["tf"]) if c and c.get("kind") != "mm" else None
             if SEND_CHART and c and c.get("kind") != "mm" and chart_needs_fetch(c):
                 age = int((now_ms - c["t_conf"]) / (ctf * 60_000)) + 1
                 k = (c["set"], ctf)
@@ -1627,6 +1627,16 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+
+
+
+
+
+
+
+
 
 
 
