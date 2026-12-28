@@ -1,0 +1,34 @@
+name: TBR 6-9 Backtest
+on:
+  workflow_dispatch:
+    inputs:
+      asset:     { description: "Asset", type: choice, options: [all, btc, nas100, xau, csv], default: all }
+      timeframe: { description: "Candle size", type: choice, options: [1m, 5m, 15m], default: 5m }
+      days:      { description: "Days to test", default: "180" }
+      extra:     { description: "Extra flags, e.g. --target opposite", default: "" }
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pandas numpy
+      - name: Run backtest
+        env:
+          ASSET: ${{ inputs.asset }}
+          TIMEFRAME: ${{ inputs.timeframe }}
+          DAYS: ${{ inputs.days }}
+          EXTRA: ${{ inputs.extra }}
+        run: python tbr_backtest.py --asset "$ASSET" --timeframe "$TIMEFRAME" --days "$DAYS" $EXTRA
+      - name: Show summary
+        if: always()
+        run: cat tbr_results/summary.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tbr-backtest-results
+          path: tbr_results/
