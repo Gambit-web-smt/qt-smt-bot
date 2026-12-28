@@ -118,6 +118,7 @@ SEND_BULLISH = True          # low swept by some assets, not all
 #   capital  = Capital.com REST API (needs the 3 CAPITAL_* secrets; candles 5m / 15m / 1H, 4H is built from 1H)
 #   twelve   = Twelve Data (needs TWELVE_DATA_KEY, free = 800 calls/day, so keep it as a BACKUP only)
 #   yahoo    = Yahoo Finance (NQ=F / ES=F / YM=F futures trade ~23h a day, unlike the cash indices ^NDX etc.)
+MARKET_HOURS_ONLY = True      # indices / metals on MEXC / OKX trade 24/7: True = ignore the weekend (the 17:00 NY hour is kept)
 SETS = {
     "Set 1": [
         {"name": "BTCUSD", "fast": [("mexc", "BTC_USDT"), ("hyperliquid", "BTC")], "src": [("coinbase", "BTC-USD"), ("okx", "BTC-USDT-SWAP"), ("bybit", "BTCUSDT")]},
@@ -127,13 +128,13 @@ SETS = {
     # "fast" = near real-time perpetuals, used on small candles (Week / Day / Session)
     # "src"  = long history, used by Month / Quarter / Quad and as backup if "fast" fails
     "Set 2": [
-        {"name": "NDX", "fast": [("capital", "US100"), ("hyperliquid", "xyz:XYZ100")], "src": [("yahoo", "NQ=F"), ("yahoo", "^NDX")]},
-        {"name": "SPX", "fast": [("capital", "US500"), ("hyperliquid", "xyz:SP500")], "src": [("yahoo", "ES=F"), ("yahoo", "^GSPC")]},
-        {"name": "DJI", "fast": [("capital", "US30")], "src": [("yahoo", "YM=F"), ("yahoo", "^DJI")]},   # delete this line for a 2-asset Set 2
+        {"name": "NDX", "main": True, "fast": [("mexc", "NAS100_USDT"), ("capital", "US100"), ("hyperliquid", "xyz:XYZ100")], "src": [("yahoo", "NQ=F"), ("yahoo", "^NDX")]},
+        {"name": "SPX", "main": True, "fast": [("mexc", "SPX500_USDT"), ("capital", "US500"), ("hyperliquid", "xyz:SP500")], "src": [("yahoo", "ES=F"), ("yahoo", "^GSPC")]},
+        {"name": "DJI", "main": True, "fast": [("mexc", "US30_USDT"), ("capital", "US30")], "src": [("yahoo", "YM=F"), ("yahoo", "^DJI")]},   # delete this line for a 2-asset Set 2
     ],
     "Set 3": [
-        {"name": "XAUUSD", "fast": [("capital", "GOLD"), ("hyperliquid", "xyz:GOLD")], "src": [("yahoo", "GC=F"), ("twelve", "XAU/USD")]},
-        {"name": "XAGUSD", "fast": [("capital", "SILVER"), ("hyperliquid", "xyz:SILVER")], "src": [("yahoo", "SI=F"), ("twelve", "XAG/USD")]},
+        {"name": "XAUUSD", "main": True, "fast": [("okx", "XAU-USDT-SWAP"), ("capital", "GOLD"), ("hyperliquid", "xyz:GOLD")], "src": [("yahoo", "GC=F"), ("twelve", "XAU/USD")]},
+        {"name": "XAGUSD", "main": True, "fast": [("okx", "XAG-USDT-SWAP"), ("capital", "SILVER"), ("hyperliquid", "xyz:SILVER")], "src": [("yahoo", "SI=F"), ("twelve", "XAG/USD")]},
     ],
 }
 # ═══════════════════════════════════════════════════════════════════════════════════
@@ -209,7 +210,7 @@ def f_bybit(sym, tf, n):
 
 
 def f_okx(inst, tf, n):
-    bar = {1: "1m", 5: "5m", 15: "15m", 30: "30m", 60: "1H", 240: "4H", 1440: "1D"}[tf]
+    bar = {1: "1m", 5: "5m", 15: "15m", 30: "30m", 60: "1H", 240: "4H", 1440: "1Dutc"}[tf]
     out, after = {}, None
     for ep, lim in (("candles", 300), ("history-candles", 100)):
         while len(out) < n:
@@ -223,7 +224,8 @@ def f_okx(inst, tf, n):
             if not rows:
                 break
             for r in rows:
-                out[int(r[0])] = (float(r[1]), float(r[2]), float(r[3]), float(r[4]))
+                if not (MARKET_HOURS_ONLY and inst.startswith(("XAU-", "XAG-")) and not market_open(int(r[0]))):
+                    out[int(r[0])] = (float(r[1]), float(r[2]), float(r[3]), float(r[4]))
             after = rows[-1][0]
             if len(rows) < lim:
                 break
@@ -297,10 +299,11 @@ def f_yahoo(sym, tf, n):
 
 
 def market_open(ts_ms):
-    """perpetuals trade 24/7: drop the hours the real market is closed, so quarters match the chart"""
+    """perpetuals trade 24/7: ignore only the low volume weekend (Friday 18:00 to Sunday 18:00 NY).
+    The 17:00 NY hour is kept, like on the exchange chart."""
     t = datetime.fromtimestamp(ts_ms / 1000, tz=NY)
     wd, h = t.weekday(), t.hour                      # Monday = 0
-    return not (h == 17 or wd == 5 or (wd == 4 and h >= 17) or (wd == 6 and h < 18))
+    return not (wd == 5 or (wd == 4 and h >= 18) or (wd == 6 and h < 18))
 
 
 def f_hyperliquid(sym, tf, n):
@@ -373,7 +376,7 @@ def f_capital(sym, tf, n):
 
 
 def f_mexc(sym, tf, n):
-    iv = {1: "Min1", 5: "Min5", 15: "Min15", 60: "Min60"}[tf]
+    iv = {1: "Min1", 5: "Min5", 15: "Min15", 60: "Min60", 240: "Hour4", 1440: "Day1"}[tf]
     end = int(time.time())
     first = end - n * tf * 60
     out = {}
@@ -386,7 +389,7 @@ def f_mexc(sym, tf, n):
         if not k.get("time"):
             break
         for t, o, h, l, c in zip(k["time"], k["open"], k["high"], k["low"], k["close"]):
-            if not sym.startswith("US") or market_open(int(t) * 1000):      # crypto trades 24/7, the US indices do not
+            if not (MARKET_HOURS_ONLY and sym.startswith(("US", "NAS100", "SPX500"))) or market_open(int(t) * 1000):   # crypto stays 24/7
                 out[int(t) * 1000] = (float(o), float(h), float(l), float(c))
         end = start - 1
         time.sleep(0.15)
@@ -403,11 +406,12 @@ def fetch_asset(asset, n_bars, tf, use_fast=True):
     # "xyz:" indices (NDX / SPX) also serve 1H and 1D here; 4H, 1W and 1M are built from those, Yahoo is the backup
     def hl_ok(p, s):
         return p == "hyperliquid" and ((tf <= 240 and not s.startswith("xyz:")) or (tf in (60, 1440) and s.startswith("xyz:")))
-    fast = [(p, s) for p, s in asset.get("fast", []) if use_fast and (tf <= 15 or hl_ok(p, s) or (p in ("capital", "mexc") and tf == 60))]
+    fast = [(p, s) for p, s in asset.get("fast", []) if use_fast and ((asset.get("main") and p in ("mexc", "okx") and tf <= 1440) or tf <= 15 or hl_ok(p, s) or (p in ("capital", "mexc") and tf == 60))]
     for prov, sym in fast + asset["src"]:
         try:
             data = PROVIDERS[prov](sym, tf, n_bars)
-            if len(data) >= 20:
+            young = asset.get("main") and prov in ("mexc", "okx") and tf >= 1440 and len(data) < 0.6 * n_bars
+            if len(data) >= 20 and not young:            # a newly listed contract falls back to longer history
                 return data, prov
             err = f"{prov}: only {len(data)} candles"
         except Exception as e:  # noqa: BLE001
@@ -1165,7 +1169,7 @@ def resample(data, kind):
 def get_candles(asset, ctf, n_bars):
     """n_bars candles of candle size ctf for one asset: fetched directly, or built from 1H / 1D candles"""
     base, kind, mult = {240: (60, "4h", 4), 10080: (1440, "1w", 7), 43200: (1440, "1m", 31)}.get(ctf, (ctf, None, 1))
-    crypto = [p for p, s in asset.get("fast", []) if p in ("hyperliquid", "mexc") and not s.startswith("xyz:")]
+    crypto = [p for p, s in asset.get("fast", []) if p in ("hyperliquid", "mexc", "okx") and not s.startswith("xyz:")]
     if ctf == 240 and crypto:
         if crypto[0] == "hyperliquid":
             base, kind, mult = 240, None, 1      # native 4H candles (00:00 UTC), same as the TradingView chart
@@ -1623,6 +1627,16 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+
+
+
+
+
+
+
+
 
 
 
