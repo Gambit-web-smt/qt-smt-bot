@@ -4,7 +4,7 @@ on:
     inputs:
       days:
         description: "Days to test"
-        default: "90"
+        default: "180"
       tp_sd:
         description: "Target SD level"
         default: "-3.5"
@@ -31,3 +31,4 @@ jobs:
         with:
           name: backtest-results
           path: backtest_results/
+
