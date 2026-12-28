@@ -79,6 +79,8 @@ FILTER_MMXM = True               # True = only send signals where the MMXM check
 # ── MMXM full model (PD array, ERL/IRL, timeframe alignment, stages) ──
 MMXM_REQUIRE_HTF_PDA = True      # part of the MMXM check: the reversal (terminus) must tap a higher-timeframe PD array
 SEND_MMXM_STAGES = True          # extra alerts: MSS, 1st / 2nd re-accumulation (re-distribution), reprice to O.C.
+COMBINE_SMT = True               # True = an MMXM stage alert needs a same-direction SMT at the reversal (both in one message)
+SMT_NEAR_BARS = 10               # max candles between the SMT extreme and the model's reversal candle
 MM_HTF = {1: 15, 5: 60, 15: 240, 60: 1440, 240: 10080, 1440: 43200, 10080: 43200}   # entry candle -> PD array candle
 MM_LOOKBACK = 200                # candles searched for the model
 MM_OC_LEN = 20                   # candles before the O.C. extreme that form the original consolidation
@@ -671,6 +673,7 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
     # never judge a candle that one of the three feeds has not delivered yet (avoids false SMT)
     last_ts = min(max(d) for d in data)
     events = []
+    smts = {}                                     # (bull, extreme time) -> valid SMT, used by the MMXM stage alerts
     for cyc in cycles:
         sec = CYCLE_SEC[cyc] if not (cyc == "Week" and REMAP_4H) else 604800
         if sec / (tf * 60) < MIN_BARS_PER_QUARTER:
@@ -689,6 +692,7 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
             emit(ts, key + "|cancel", f"❌ Removed: {what}\n{why}", parent=key)
 
         def drop(ts, e, why, whole_smt=True):
+            smts.pop((e["bull"], e.get("sw_ts")), None)
             if e["tc_key"]:
                 cancel(ts, e["tc_key"], f"{e['name']} TCISD", why)
             if whole_smt and e["sent"]:
@@ -930,6 +934,8 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
                          f"{'🟢 Bullish' if bull else '🔴 Bearish'} {typ} · {label} Q{q + 1} {'low' if bull else 'high'} (live)\n"
                          f"{split_names(cur[which], prv[which], not bull, names)}\n"
                          f"{names[0]} {'below' if bull else 'above'} True Open {true_open:g}")
+                if e["sent"]:
+                    smts[(bull, e["sw_ts"])] = (e["name"], e["info"])
                 # the swing candle can confirm too, if its body closes through the level
                 if moved:
                     for j in range(e["sw"], i + 1):
@@ -943,12 +949,19 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
                 m = mm_model(bars, bar_ts, HTF_DATA.get((set_name, tf)), MM_HTF.get(tf), bull)
                 if not m or not m["pda"]:
                     continue
+                near = [(abs(t - m["t_ts"]), v) for (b_, t), v in smts.items()
+                        if b_ == bull and abs(t - m["t_ts"]) <= SMT_NEAR_BARS * tf * 60_000]
+                if COMBINE_SMT and not near:
+                    log(f"   MMXM {set_name} {tf_name(tf)} {'MMBM' if bull else 'MMSM'}: no SMT at the reversal, not sent")
+                    continue
+                smt = min(near)[1] if near else None
+                smt_line = f"\nSMT ✅ {smt[0]} · {smt[1]}" if smt else ""
                 for name, j in m["events"].items():
                     if len(bars) - 1 - j > MAX_ALERT_DELAY_CANDLES:
                         continue
                     events.append({"ts": bar_ts[j], "key": f"{set_name}|{tf}|mm|{bull}|{m['t_ts']}|{name}",
                                    "parent": None, "chart": None,
-                                   "text": f"{'🔵' if bull else '🟠'} MMXM {name} · {set_name} {names[0]}\n{mm_text(m, tf)}"})
+                                   "text": f"{'🔵' if bull else '🟠'} {'SMT + ' if smt else ''}MMXM {name} · {set_name} {names[0]}\n{mm_text(m, tf)}{smt_line}"})
         # status for the Actions log: which SMTs are still waiting, and why
         if bars:
             for e in entries:
@@ -1481,6 +1494,16 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+
+
+
+
+
+
+
+
 
 
 
