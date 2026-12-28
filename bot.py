@@ -935,7 +935,11 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
                          f"{split_names(cur[which], prv[which], not bull, names)}\n"
                          f"{names[0]} {'below' if bull else 'above'} True Open {true_open:g}")
                 if e["sent"]:
-                    smts[(bull, e["sw_ts"])] = (e["name"], e["info"])
+                    w_ = wick if hw else body         # which values diverge: wicks or bodies
+                    info_ = (f"{typ}\n{split_names(cur[w_], prv[w_], not bull, names)}\n"    # latest reading, same as the chart
+                             f"{names[0]} {'below' if bull else 'above'} True Open {true_open:g}")
+                    smts[(bull, e["sw_ts"])] = (e["name"], info_, {"wick": w_ in (0, 1), "prv": list(prv[w_]),
+                                                                       "cur": list(cur[w_]), "q_start": q_start})
                 # the swing candle can confirm too, if its body closes through the level
                 if moved:
                     for j in range(e["sw"], i + 1):
@@ -956,12 +960,16 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
                     continue
                 smt = min(near)[1] if near else None
                 smt_line = f"\nSMT ✅ {smt[0]} · {smt[1]}" if smt else ""
+                pic = None
+                if SEND_CHART and smt:
+                    pic = mm_chart_data(data, names, bars, bar_ts, m, smt[2], tf,
+                                        f"{set_name} · {'MMBM' if bull else 'MMSM'} + {smt[0]} SMT")
                 for name, j in m["events"].items():
                     if len(bars) - 1 - j > MAX_ALERT_DELAY_CANDLES:
                         continue
                     events.append({"ts": bar_ts[j], "key": f"{set_name}|{tf}|mm|{bull}|{m['t_ts']}|{name}",
-                                   "parent": None, "chart": None,
-                                   "text": f"{'🔵' if bull else '🟠'} {'SMT + ' if smt else ''}MMXM {name} · {set_name} {names[0]}\n{mm_text(m, tf)}{smt_line}"})
+                                   "parent": None, "chart": pic,
+                                   "text": f"{'🔵' if bull else '🟠'} {'SMT + ' if smt else ''}MMXM {name} · {set_name} {names[0]}\n{mm_text(m, tf)}{mm_plan(m)}{smt_line}"})
         # status for the Actions log: which SMTs are still waiting, and why
         if bars:
             for e in entries:
@@ -1309,6 +1317,125 @@ def demo_chart():
             "title": "DEMO (not a real alert) · NDX"}
 
 
+def mm_entry(m):
+    """planned entry = first touch of the latest right-side FVG, invalidation = the reversal extreme.
+    None when there is no gap, the model is complete, or the gap is not between invalidation and target."""
+    if not m["fvg"] or m["phase"] == "repriced to O.C.":
+        return None
+    entry = m["fvg"][1] if m["bull"] else m["fvg"][0]
+    sl, tp = m["terminus"], m["oc"]
+    return entry if (sl < entry < tp if m["bull"] else tp < entry < sl) else None
+
+
+def mm_plan(m):
+    e = mm_entry(m)
+    if e is None:
+        return f"\nEntry — no valid zone · Invalidation {m['terminus']:g}"
+    rr = abs(m["oc"] - e) / abs(e - m["terminus"])
+    return (f"\nEntry (FVG limit) {e:g} · Invalidation: close {'below' if m['bull'] else 'above'} {m['terminus']:g}"
+            f" · Target {m['oc']:g} · RR {rr:.1f}")
+
+
+def mm_chart_data(data, names, bars, bar_ts, m, smt, tf, title):
+    """everything render_mm_chart needs: the two SMT points of every asset + the candles around the model"""
+    bull, q_start = m["bull"], smt["q_start"]
+
+    def val(k):                                  # the number the divergence was measured on
+        o, h, l, c = k
+        if smt["wick"]:
+            return l if bull else h
+        return min(o, c) if bull else max(o, c)
+
+    points = []
+    for d, pv, cv in zip(data, smt["prv"], smt["cur"]):
+        a_ = max((t for t, k in d.items() if t < q_start and val(k) == pv), default=None)
+        b_ = max((t for t, k in d.items() if t >= q_start and val(k) == cv), default=None)
+        points.append(((a_, pv), (b_, cv)))
+    t_ix = bar_ts.index(m["t_ts"])
+    first = min([t_ix - 50] + [bisect.bisect_left(bar_ts, a[0]) - 5 for a, _ in points if a[0] is not None])
+    first = max(0, first, len(bars) - 220)
+    return {"kind": "mm", "ts": bar_ts[first:], "bars": [[d.get(t) for t in bar_ts[first:]] for d in data],
+            "names": names, "points": points, "m": m, "tf": tf, "title": title}
+
+
+def render_mm_chart(c):
+    """PNG: asset 1 with the MMXM levels, the other assets below; the yellow line on each one is the SMT"""
+    try:
+        import io
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib.patches import Rectangle
+    except Exception as e:  # noqa: BLE001
+        log("chart skipped (matplotlib not installed):", e)
+        return None
+    try:
+        ts, m, n = c["ts"], c["m"], len(c["ts"])
+        rows = len(c["names"])
+        bg, fg, grid, up, dn = "#131722", "#d1d4dc", "#2a2e39", "#26a69a", "#ef5350"
+        fig, axes = plt.subplots(rows, 1, figsize=(11, 5.6 + 2.6 * (rows - 1)), dpi=110, sharex=True,
+                                 gridspec_kw={"height_ratios": [2.3] + [1] * (rows - 1)})
+        axes = [axes] if rows == 1 else list(axes)
+        fig.patch.set_facecolor(bg)
+        ix = {t: k for k, t in enumerate(ts)}
+        for a, (ax, name) in enumerate(zip(axes, c["names"])):
+            ax.set_facecolor(bg)
+            for k, b in enumerate(c["bars"][a]):
+                if b is None:
+                    continue
+                o, h, l, cl = b
+                col = up if cl >= o else dn
+                ax.vlines(k, l, h, color=col, linewidth=0.9)
+                ax.add_patch(Rectangle((k - 0.32, min(o, cl)), 0.64, abs(cl - o) or (h - l) * 0.03, color=col, linewidth=0))
+            (ta, va), (tb, vb) = c["points"][a]
+            if ta in ix and tb in ix:
+                ax.plot([ix[ta], ix[tb]], [va, vb], color="#f5c542", linewidth=1.8, marker="o", markersize=4)
+                swept = vb < va if m["bull"] else vb > va
+                ax.annotate("swept" if swept else "held", (ix[tb], vb), color="#f5c542", fontsize=9,
+                            xytext=(0, -13 if m["bull"] else 7), textcoords="offset points", ha="center")
+            ax.set_title(f"{c['title']} · {tf_name(c['tf'])} (NY time)" if a == 0 else name, color=fg, fontsize=10, loc="left")
+            ax.tick_params(colors=fg, labelsize=8)
+            ax.grid(color=grid, linewidth=0.5)
+            ax.margins(y=0.1)
+            for sp in ax.spines.values():
+                sp.set_color(grid)
+
+        ax = axes[0]
+        entry = mm_entry(m)
+        levels = [(m["oc"], "#b388ff", "Target (O.C.)", "--"), (m["mss_level"], "#ff9800", "MSS", ":"),
+                  (m["terminus"], "#ff5252", "Invalidation", "-")]
+        if entry is not None:
+            levels.append((entry, "#ffffff", "Entry", "-"))
+        ys = [v for b in c["bars"][0] if b for v in (b[1], b[2])] + [lv[0] for lv in levels]
+        gap, last = (max(ys) - min(ys)) * 0.035, None
+        for y, col, label, style in sorted(levels, key=lambda lv: lv[0]):
+            ax.axhline(y, color=col, linestyle=style, linewidth=1.1)
+            last = y if last is None else max(y, last + gap)          # keep the labels from overlapping
+            ax.text(n + max(6, n * 0.05) + 1, last, f"{label} {y:g}", color=col, fontsize=8, va="center",
+                    bbox={"facecolor": bg, "edgecolor": "none", "pad": 1})
+        if entry is not None:                                          # risk (red) and reward (green) boxes
+            for y, col in ((m["terminus"], "#ff5252"), (m["oc"], "#26a69a")):
+                ax.add_patch(Rectangle((n - 0.5, min(entry, y)), max(6, n * 0.05), abs(y - entry), color=col, alpha=0.25, linewidth=0))
+        if m["fvg"]:
+            lo, hi = m["fvg"]
+            x0 = max(0, ix.get(m["t_ts"], 0))
+            ax.add_patch(Rectangle((x0, lo), n - x0, hi - lo, color="#2962ff", alpha=0.22, linewidth=0))
+            ax.text(x0 + 1, hi, "FVG", color="#82b1ff", fontsize=8, va="bottom")
+        ax.set_xlim(-1, n + max(30, n * 0.3))
+        step = max(1, n // 8)
+        axes[-1].set_xticks(range(0, n, step))
+        axes[-1].set_xticklabels([datetime.fromtimestamp(ts[k] / 1000, tz=NY).strftime("%m-%d %H:%M")
+                                  for k in range(0, n, step)], rotation=30, ha="right")
+        fig.tight_layout()
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", facecolor=bg, bbox_inches="tight")
+        plt.close(fig)
+        return buf.getvalue()
+    except Exception as e:  # noqa: BLE001
+        log("chart error:", type(e).__name__, e)
+        return None
+
+
 # ───────────────────────────── SIGNAL LOG ─────────────────────────────
 CSV_FIELDS = ["id", "time_ny", "known_ms", "confirm_ms", "tf", "set", "asset", "cycle", "quarter", "side", "status", "reason",
               "late_candles", "tcisd", "entry", "stop", "target", "result", "result_ms", "mae", "max_sd", "mmxm", "mm_pd", "mm_fvg", "mm_target", "mm_why"]
@@ -1439,7 +1566,7 @@ def main():
         for e in fresh:
             c = e.get("chart")
             ctf = CHART_TF.get(c["cycle"], c["tf"]) if c else None
-            if SEND_CHART and c and chart_needs_fetch(c):
+            if SEND_CHART and c and c.get("kind") != "mm" and chart_needs_fetch(c):
                 age = int((now_ms - c["t_conf"]) / (ctf * 60_000)) + 1
                 k = (c["set"], ctf)
                 need[k] = max(need.get(k, 0), CHART_BARS.get(c["cycle"], 80) + age)
@@ -1460,7 +1587,9 @@ def main():
                     continue
             text = e["text"] + f"\n\n{stamp} NY"
             png = None
-            if SEND_CHART and e.get("chart"):
+            if SEND_CHART and e.get("chart") and e["chart"].get("kind") == "mm":
+                png = render_mm_chart(e["chart"])
+            elif SEND_CHART and e.get("chart"):
                 b_, t_, tf_ = chart_view(e["chart"], cache, need)
                 png = render_chart({**e["chart"], "bars": b_, "ts": t_, "tf": tf_})
             if send_alert(text, dry, png):
@@ -1494,6 +1623,16 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+
+
+
+
+
+
+
+
 
 
 
