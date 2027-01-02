@@ -102,20 +102,20 @@ SEND_BULLISH = True          # low swept by some assets, not all
 #   yahoo    = Yahoo Finance (NQ=F / ES=F / YM=F futures trade ~23h a day, unlike the cash indices ^NDX etc.)
 SETS = {
     "Set 1": [
-        {"name": "BTCUSD", "fast": [("mexc", "BTC_USDT"), ("hyperliquid", "BTC")], "src": [("coinbase", "BTC-USD"), ("okx", "BTC-USDT-SWAP"), ("bybit", "BTCUSDT")]},
-        {"name": "ETHUSD", "fast": [("mexc", "ETH_USDT"), ("hyperliquid", "ETH")], "src": [("coinbase", "ETH-USD"), ("okx", "ETH-USDT-SWAP"), ("bybit", "ETHUSDT")]},
-        {"name": "XRPUSD", "fast": [("mexc", "XRP_USDT"), ("hyperliquid", "XRP")], "src": [("coinbase", "XRP-USD"), ("okx", "XRP-USDT-SWAP"), ("bybit", "XRPUSDT")]},
+        {"name": "BTCUSD", "fast": [("mexc", "BTC_USDT"), ("hyperliquid", "BTC")], "src": [("mexc", "BTC_USDT"), ("coinbase", "BTC-USD"), ("okx", "BTC-USDT-SWAP"), ("bybit", "BTCUSDT")]},
+        {"name": "ETHUSD", "fast": [("mexc", "ETH_USDT"), ("hyperliquid", "ETH")], "src": [("mexc", "ETH_USDT"), ("coinbase", "ETH-USD"), ("okx", "ETH-USDT-SWAP"), ("bybit", "ETHUSDT")]},
+        {"name": "XRPUSD", "fast": [("mexc", "XRP_USDT"), ("hyperliquid", "XRP")], "src": [("mexc", "XRP_USDT"), ("coinbase", "XRP-USD"), ("okx", "XRP-USDT-SWAP"), ("bybit", "XRPUSDT")]},
     ],
     # "fast" = near real-time perpetuals, used on small candles (Week / Day / Session)
     # "src"  = long history, used by Month / Quarter / Quad and as backup if "fast" fails
-    "Set 2": [   # indices: Yahoo is the main source, Hyperliquid only if Yahoo fails
-        {"name": "NDX", "src": [("yahoo", "NQ=F"), ("yahoo", "^NDX"), ("hyperliquid", "xyz:XYZ100")]},
-        {"name": "SPX", "src": [("yahoo", "ES=F"), ("yahoo", "^GSPC"), ("hyperliquid", "xyz:SP500")]},
-        {"name": "DJI", "src": [("yahoo", "YM=F"), ("yahoo", "^DJI")]},
+    "Set 2": [   # indices: MEXC perpetuals are the main source, Yahoo / Hyperliquid are backups
+        {"name": "NDX", "src": [("mexc", "NAS100_USDT"), ("yahoo", "NQ=F"), ("yahoo", "^NDX"), ("hyperliquid", "xyz:XYZ100")]},
+        {"name": "SPX", "src": [("mexc", "SP500_USDT"), ("mexc", "SPX500_USDT"), ("yahoo", "ES=F"), ("yahoo", "^GSPC"), ("hyperliquid", "xyz:SP500")]},
+        {"name": "DJI", "src": [("mexc", "US30_USDT"), ("yahoo", "YM=F"), ("yahoo", "^DJI")]},
     ],
-    "Set 3": [   # metals: Twelve Data (spot) is the main source, Yahoo futures only if it fails
-        {"name": "XAUUSD", "src": [("twelve", "XAU/USD"), ("yahoo", "GC=F")]},
-        {"name": "XAGUSD", "src": [("twelve", "XAG/USD"), ("yahoo", "SI=F")]},
+    "Set 3": [   # metals: OKX perpetuals are the main source, Twelve Data / Yahoo are backups
+        {"name": "XAUUSD", "src": [("okx", "XAU-USDT-SWAP"), ("twelve", "XAU/USD"), ("yahoo", "GC=F")]},
+        {"name": "XAGUSD", "src": [("okx", "XAG-USDT-SWAP"), ("twelve", "XAG/USD"), ("yahoo", "SI=F")]},
     ],
 }
 # ═══════════════════════════════════════════════════════════════════════════════════
@@ -169,6 +169,10 @@ def http_json(url, headers=None, data=None, timeout=25):
 # ───────────────────────────── DATA PROVIDERS ─────────────────────────────
 # each returns {bar_start_ms: (open, high, low, close)} including the still-forming bar
 
+# perpetuals that follow a market which closes (nights / weekends are removed)
+MARKET_HOURS_ONLY = {"NAS100_USDT", "SP500_USDT", "SPX500_USDT", "US30_USDT", "XAU-USDT-SWAP", "XAG-USDT-SWAP"}
+
+
 def f_bybit(sym, tf, n):
     out, end = {}, None
     while len(out) < n:
@@ -191,7 +195,7 @@ def f_bybit(sym, tf, n):
 
 
 def f_okx(inst, tf, n):
-    bar = {1: "1m", 5: "5m", 15: "15m", 30: "30m", 60: "1H", 240: "4H", 1440: "1D"}[tf]
+    bar = {1: "1m", 5: "5m", 15: "15m", 30: "30m", 60: "1H", 240: "4H", 1440: "1Dutc"}[tf]
     out, after = {}, None
     for ep, lim in (("candles", 300), ("history-candles", 100)):
         while len(out) < n:
@@ -210,6 +214,8 @@ def f_okx(inst, tf, n):
             if len(rows) < lim:
                 break
             time.sleep(0.15)
+    if inst in MARKET_HOURS_ONLY:
+        out = {t: v for t, v in out.items() if market_open(t)}
     return out
 
 
@@ -398,7 +404,7 @@ def f_capital(sym, tf, n):
 
 
 def f_mexc(sym, tf, n):
-    iv = {1: "Min1", 5: "Min5", 15: "Min15", 60: "Min60"}[tf]
+    iv = {1: "Min1", 5: "Min5", 15: "Min15", 60: "Min60", 240: "Hour4", 1440: "Day1"}[tf]
     end = int(time.time())
     first = end - n * tf * 60
     out = {}
@@ -411,7 +417,7 @@ def f_mexc(sym, tf, n):
         if not k.get("time"):
             break
         for t, o, h, l, c in zip(k["time"], k["open"], k["high"], k["low"], k["close"]):
-            if not sym.startswith("US") or market_open(int(t) * 1000):      # crypto trades 24/7, the US indices do not
+            if sym not in MARKET_HOURS_ONLY or market_open(int(t) * 1000):   # crypto trades 24/7, indices / metals do not
                 out[int(t) * 1000] = (float(o), float(h), float(l), float(c))
         end = start - 1
         time.sleep(0.15)
@@ -429,16 +435,26 @@ def fetch_asset(asset, n_bars, tf, use_fast=True):
     def hl_ok(p, s):
         return p == "hyperliquid" and ((tf <= 240 and not s.startswith("xyz:")) or (tf in (60, 1440) and s.startswith("xyz:")))
     fast = [(p, s) for p, s in asset.get("fast", []) if use_fast and (tf <= 15 or hl_ok(p, s) or (p in ("capital", "mexc") and tf == 60))]
+    best = None                          # longest daily history seen, if no source has enough
     for prov, sym in fast + asset["src"]:
         try:
             data = PROVIDERS[prov](sym, tf, n_bars)
             if len(data) >= 20:
-                return data, prov
+                if tf != 1440:
+                    return data, prov
+                # same timestamp (00:00 UTC) for every source, so the assets of a set line up
+                data = {(t + 21_600_000) // 86_400_000 * 86_400_000: v for t, v in sorted(data.items())}
+                if min(data) <= (time.time() - 0.85 * n_bars * 86400) * 1000:
+                    return data, prov
+                if best is None or min(data) < min(best[0]):
+                    best = (data, prov)
+                log(f"   ! {asset['name']} via {prov}: history too short, trying the next source")
+                continue
             err = f"{prov}: only {len(data)} candles"
         except Exception as e:  # noqa: BLE001
             err = f"{prov}: {type(e).__name__} {e}"
         log(f"   ! {asset['name']} via {prov} failed -> {err}")
-    return None, err
+    return best if best else (None, err)
 
 
 _base_cache = {}
