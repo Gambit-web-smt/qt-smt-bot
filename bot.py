@@ -15,7 +15,7 @@ Secrets (set in GitHub -> Settings -> Secrets and variables -> Actions):
   TELEGRAM_BOT_TOKEN   required
   TELEGRAM_CHAT_ID     required
   DISCORD_WEBHOOK      optional (Discord channel webhook URL, alerts are also sent there)
-  TWELVE_DATA_KEY      optional (free twelvedata.com API key, backup source for indices / metals)
+  TWELVE_DATA_KEY      optional (free twelvedata.com API key, main source for metals)
   CAPITAL_API_KEY / CAPITAL_EMAIL / CAPITAL_PASSWORD   optional (Capital.com candles for US100 / US500 / US30 / GOLD / SILVER)
   CAPITAL_DEMO         optional, set to 1 to use the Capital.com demo server
 
@@ -40,7 +40,7 @@ from zoneinfo import ZoneInfo
 
 # ═══════════════════════════════ SETTINGS (edit here) ═══════════════════════════════
 TIMEFRAME_MIN = 5            # candle size used for the analysis: 1, 5, 15, 30, 60 or 240
-CYCLES = ["Day"]             # Full MMXM was only backtested on the 15m (Day) cycle
+CYCLES = ["Quad", "Year", "Quarter", "Month", "Week", "Day"]   # any of: Quad, Year, Quarter, Month, Week, Day, Session, Micro
 MIN_BARS_PER_QUARTER = 3     # skip a cycle if one quarter has fewer candles than this
 MONTH_WEEKS_ON_4H = True     # on 4H, the Week cycle uses month weeks 1-4 as Q1-Q4
 QUAD_ANCHOR = 2023           # year that is Q1 of the 4-year cycle
@@ -65,37 +65,18 @@ FILTER_HTF_ALIGN = False         # needs a live SMT in the same direction on a h
 HTF_PARENTS = {"Session": ("Day", "Week"), "Day": ("Week",), "Week": ("Month",), "Month": ("Quarter",),
                "Quarter": ("Year",), "Year": ("Quad",)}
 FILTER_ONE_PER_QUARTER = False   # only the first confirmed signal per set + cycle + quarter
-FILTER_QUARTERS = False
-ALLOWED_QUARTERS = (1, 2, 3, 4)  # only used when FILTER_QUARTERS = True, e.g. (3, 4) = SMT in Q3 (vs Q2) and in Q4 (vs Q3)
-# ── MMXM (Market Maker Model), checked on every SMT + TCISD confirmation ──
-#   1 original consolidation = defining range of Q1 (last 2/3 of Q1, same as the indicator's DFR) of this cycle
-#   2 liquidity engineered   = after Q1, price swept the range low (buy model) / range high (sell model)
-#   3 smart money reversal   = the confirming candle is a displacement (body bigger than the recent average)
-#   4 delivery               = price is still on the near side of the range, target = the far side of the range
-MMXM_TAG = True                  # show the MMXM check in the alert and in signals.csv
-MMXM_REQUIRE_PD = True           # True = the confirming close must be in discount (buy) / premium (sell) of the dealing range
-MMXM_REQUIRE_FVG = True          # True = the reversal leg must have left a fair value gap in the signal direction
-FILTER_MMXM = False              # True = only send signals where the MMXM check is valid
-# ── MMXM full model (PD array, ERL/IRL, timeframe alignment, stages) ──
-FULL_MMXM = True                 # alert only when the 15m model has a 4H PD array + MSS; stop = model reversal, target = O.C.
-MMXM_REQUIRE_HTF_PDA = True      # part of the MMXM check: the reversal (terminus) must tap a higher-timeframe PD array
-SEND_MMXM_STAGES = False         # extra alerts: MSS, 1st / 2nd re-accumulation (re-distribution), reprice to O.C.
-COMBINE_SMT = True               # True = an MMXM stage alert needs a same-direction SMT at the reversal (both in one message)
-SMT_NEAR_BARS = 10               # max candles between the SMT extreme and the model's reversal candle
-MM_HTF = {1: 15, 5: 60, 15: 240, 60: 1440, 240: 10080, 1440: 43200, 10080: 43200}   # entry candle -> PD array candle
-MM_LOOKBACK = 200                # candles searched for the model
-MM_OC_LEN = 20                   # candles before the O.C. extreme that form the original consolidation
-MM_PIVOT = 3                     # swing strength (candles on each side)
-HTF_DATA = {}                    # (set, candle size) -> higher-timeframe candles of the reference asset
+FILTER_QUARTERS = True
+ALLOWED_QUARTERS = (3, 4)        # only SMT between Q2 and Q3 (formed in Q3) or between Q3 and Q4 (formed in Q4)
 LOG_SIGNALS = True               # write every signal (sent AND filtered) and its result to signals.csv
 TARGET_SD = -3.5                   # the result is "tp" when this SD level is hit before the SMT extreme ("sl")
 MAX_ALERT_DELAY_CANDLES = 2     # no alert when the confirming candle closed more than this many candles ago (late run)
+MAX_DELAY_BY_SET = {"Set 2": 4}  # Yahoo futures data can lag, so the indices get more room
 TRACK_HOURS = 24                 # mae / max_sd keep being tracked this long after the signal
 RECORDS = {}                     # confirmations found in this run
 BIAS = {}                        # (set, cycle) -> [(candle close time, sides with a live SMT)], filled every run
 INVALIDATE_BY_CLOSE = True   # False = a wick beyond the SMT extreme invalidates it
 MAX_ACTIVE_SMT = 6           # per cycle, same as the indicator
-SEND_CHART = True            # attach a chart image to every alert (first asset of the set)
+SEND_CHART = True            # attach a chart image to every alert (all assets of the set)
 # candle size of the chart picture, per cycle (same choices as CYCLE_TF). Default: same as the analysis candles.
 CHART_TF = dict(CYCLE_TF)
 # how many candles the chart shows, per cycle
@@ -117,9 +98,8 @@ SEND_BULLISH = True          # low swept by some assets, not all
 # Each asset lists data sources in order; the first one that works is used.
 #   coinbase = Coinbase spot (USD)         okx   = OKX swap           bybit = Bybit USDT perpetual (blocked on many US servers)
 #   capital  = Capital.com REST API (needs the 3 CAPITAL_* secrets; candles 5m / 15m / 1H, 4H is built from 1H)
-#   twelve   = Twelve Data (needs TWELVE_DATA_KEY, free = 800 calls/day, so keep it as a BACKUP only)
+#   twelve   = Twelve Data (needs TWELVE_DATA_KEY, free = 8 calls/min and 800/day; 15m / 4H / 1D are cached in state.json)
 #   yahoo    = Yahoo Finance (NQ=F / ES=F / YM=F futures trade ~23h a day, unlike the cash indices ^NDX etc.)
-MARKET_HOURS_ONLY = True      # indices / metals on MEXC / OKX trade 24/7: True = ignore the weekend (the 17:00 NY hour is kept)
 SETS = {
     "Set 1": [
         {"name": "BTCUSD", "fast": [("mexc", "BTC_USDT"), ("hyperliquid", "BTC")], "src": [("coinbase", "BTC-USD"), ("okx", "BTC-USDT-SWAP"), ("bybit", "BTCUSDT")]},
@@ -128,14 +108,14 @@ SETS = {
     ],
     # "fast" = near real-time perpetuals, used on small candles (Week / Day / Session)
     # "src"  = long history, used by Month / Quarter / Quad and as backup if "fast" fails
-    "Set 2": [
-        {"name": "NDX", "main": True, "fast": [("mexc", "NAS100_USDT"), ("capital", "US100"), ("hyperliquid", "xyz:XYZ100")], "src": [("yahoo", "NQ=F"), ("yahoo", "^NDX")]},
-        {"name": "SPX", "main": True, "fast": [("mexc", "SPX500_USDT"), ("capital", "US500"), ("hyperliquid", "xyz:SP500")], "src": [("yahoo", "ES=F"), ("yahoo", "^GSPC")]},
-        {"name": "DJI", "main": True, "fast": [("mexc", "US30_USDT"), ("capital", "US30")], "src": [("yahoo", "YM=F"), ("yahoo", "^DJI")]},   # delete this line for a 2-asset Set 2
+    "Set 2": [   # indices: Yahoo is the main source, Hyperliquid only if Yahoo fails
+        {"name": "NDX", "src": [("yahoo", "NQ=F"), ("yahoo", "^NDX"), ("hyperliquid", "xyz:XYZ100")]},
+        {"name": "SPX", "src": [("yahoo", "ES=F"), ("yahoo", "^GSPC"), ("hyperliquid", "xyz:SP500")]},
+        {"name": "DJI", "src": [("yahoo", "YM=F"), ("yahoo", "^DJI")]},
     ],
-    "Set 3": [
-        {"name": "XAUUSD", "main": True, "fast": [("okx", "XAU-USDT-SWAP"), ("capital", "GOLD"), ("hyperliquid", "xyz:GOLD")], "src": [("yahoo", "GC=F"), ("twelve", "XAU/USD")]},
-        {"name": "XAGUSD", "main": True, "fast": [("okx", "XAG-USDT-SWAP"), ("capital", "SILVER"), ("hyperliquid", "xyz:SILVER")], "src": [("yahoo", "SI=F"), ("twelve", "XAG/USD")]},
+    "Set 3": [   # metals: Twelve Data (spot) is the main source, Yahoo futures only if it fails
+        {"name": "XAUUSD", "src": [("twelve", "XAU/USD"), ("yahoo", "GC=F")]},
+        {"name": "XAGUSD", "src": [("twelve", "XAG/USD"), ("yahoo", "SI=F")]},
     ],
 }
 # ═══════════════════════════════════════════════════════════════════════════════════
@@ -146,7 +126,7 @@ CSV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "signals.csv
 CYCLE_SEC = {"Quad": 31536000, "Year": 7889400, "Quarter": 1971000, "Month": 604800,
              "Week": 86400, "Day": 21600, "Session": 5400, "Micro": 1350}
 # how much history each cycle needs (the quarter that ended + the one before it + margin)
-HIST_DAYS = {"Quad": 800, "Year": 200, "Quarter": 60, "Month": 30, "Week": 9, "Day": 2, "Session": 1, "Micro": 1}
+HIST_DAYS = {"Quad": 1200, "Year": 300, "Quarter": 60, "Month": 30, "Week": 9, "Day": 2, "Session": 1, "Micro": 1}
 REMAP_4H = MONTH_WEEKS_ON_4H and TIMEFRAME_MIN == 240
 
 
@@ -211,7 +191,7 @@ def f_bybit(sym, tf, n):
 
 
 def f_okx(inst, tf, n):
-    bar = {1: "1m", 5: "5m", 15: "15m", 30: "30m", 60: "1H", 240: "4H", 1440: "1Dutc"}[tf]
+    bar = {1: "1m", 5: "5m", 15: "15m", 30: "30m", 60: "1H", 240: "4H", 1440: "1D"}[tf]
     out, after = {}, None
     for ep, lim in (("candles", 300), ("history-candles", 100)):
         while len(out) < n:
@@ -225,8 +205,7 @@ def f_okx(inst, tf, n):
             if not rows:
                 break
             for r in rows:
-                if not (MARKET_HOURS_ONLY and inst.startswith(("XAU-", "XAG-")) and not market_open(int(r[0]))):
-                    out[int(r[0])] = (float(r[1]), float(r[2]), float(r[3]), float(r[4]))
+                out[int(r[0])] = (float(r[1]), float(r[2]), float(r[3]), float(r[4]))
             after = rows[-1][0]
             if len(rows) < lim:
                 break
@@ -256,7 +235,50 @@ def f_coinbase(prod, tf, n):
     return out
 
 
+TWELVE_CACHE = {}      # 15m / 4H / 1D candles, saved inside state.json between runs
+_twelve_run = {}       # 5m candles, reused within one run
+
+
 def f_twelve(sym, tf, n):
+    """5m, 15m, 4H and 1D are downloaded directly; 1H is built from 15m to stay under 800 calls/day"""
+    if tf == 5:
+        if sym not in _twelve_run:
+            _twelve_run[sym] = _twelve_get(sym, 5, 1500)
+        return _twelve_run[sym]
+    if tf == 60:
+        d, out = f_twelve(sym, 15, 1500), {}
+        for ts in sorted(d):
+            o, h, l, c = d[ts]
+            k = ts - ts % 3_600_000
+            if k in out:
+                po, ph, pl, _ = out[k]
+                out[k] = (po, max(ph, h), min(pl, l), c)
+            else:
+                out[k] = (o, h, l, c)
+        return out
+    if tf not in (15, 240, 1440):
+        return _twelve_get(sym, tf, n)
+    now = time.time()
+    key = f"{sym}|{tf}"
+    hit = TWELVE_CACHE.get(key)
+    if not hit or "next" not in hit or (now >= hit["next"] and market_open(now * 1000)):
+        d = _twelve_get(sym, tf, 1500)
+        # keep closed candles only, a half-formed one must not look closed later
+        closed = sorted((ts, v) for ts, v in d.items() if ts + tf * 60_000 <= now * 1000)
+        due = closed[-1][0] / 1000 + 2 * tf * 60 + 30 if closed else 0   # when the next candle has closed
+        retry = {15: 290, 240: 3600, 1440: 43200}[tf]                    # if it is late
+        hit = TWELVE_CACHE[key] = {
+            "next": due if due > now else now + retry,
+            "rows": ";".join(f"{ts},{o},{h},{l},{c}" for ts, (o, h, l, c) in closed),
+        }
+    out = {}
+    for row in filter(None, hit["rows"].split(";")):
+        ts, o, h, l, c = row.split(",")
+        out[int(ts)] = (float(o), float(h), float(l), float(c))
+    return out
+
+
+def _twelve_get(sym, tf, n):
     key = os.environ.get("TWELVE_DATA_KEY", "").strip()
     if not key:
         raise RuntimeError("twelve: no TWELVE_DATA_KEY secret")
@@ -300,11 +322,10 @@ def f_yahoo(sym, tf, n):
 
 
 def market_open(ts_ms):
-    """perpetuals trade 24/7: ignore only the low volume weekend (Friday 18:00 to Sunday 18:00 NY).
-    The 17:00 NY hour is kept, like on the exchange chart."""
+    """perpetuals trade 24/7: drop the hours the real market is closed, so quarters match the chart"""
     t = datetime.fromtimestamp(ts_ms / 1000, tz=NY)
     wd, h = t.weekday(), t.hour                      # Monday = 0
-    return not (wd == 5 or (wd == 4 and h >= 18) or (wd == 6 and h < 18))
+    return not (h == 17 or wd == 5 or (wd == 4 and h >= 17) or (wd == 6 and h < 18))
 
 
 def f_hyperliquid(sym, tf, n):
@@ -377,7 +398,7 @@ def f_capital(sym, tf, n):
 
 
 def f_mexc(sym, tf, n):
-    iv = {1: "Min1", 5: "Min5", 15: "Min15", 60: "Min60", 240: "Hour4", 1440: "Day1"}[tf]
+    iv = {1: "Min1", 5: "Min5", 15: "Min15", 60: "Min60"}[tf]
     end = int(time.time())
     first = end - n * tf * 60
     out = {}
@@ -390,7 +411,7 @@ def f_mexc(sym, tf, n):
         if not k.get("time"):
             break
         for t, o, h, l, c in zip(k["time"], k["open"], k["high"], k["low"], k["close"]):
-            if not (MARKET_HOURS_ONLY and sym.startswith(("US", "NAS100", "SPX500"))) or market_open(int(t) * 1000):   # crypto stays 24/7
+            if not sym.startswith("US") or market_open(int(t) * 1000):      # crypto trades 24/7, the US indices do not
                 out[int(t) * 1000] = (float(o), float(h), float(l), float(c))
         end = start - 1
         time.sleep(0.15)
@@ -407,12 +428,11 @@ def fetch_asset(asset, n_bars, tf, use_fast=True):
     # "xyz:" indices (NDX / SPX) also serve 1H and 1D here; 4H, 1W and 1M are built from those, Yahoo is the backup
     def hl_ok(p, s):
         return p == "hyperliquid" and ((tf <= 240 and not s.startswith("xyz:")) or (tf in (60, 1440) and s.startswith("xyz:")))
-    fast = [(p, s) for p, s in asset.get("fast", []) if use_fast and ((asset.get("main") and p in ("mexc", "okx") and tf <= 1440) or tf <= 15 or hl_ok(p, s) or (p in ("capital", "mexc") and tf == 60))]
+    fast = [(p, s) for p, s in asset.get("fast", []) if use_fast and (tf <= 15 or hl_ok(p, s) or (p in ("capital", "mexc") and tf == 60))]
     for prov, sym in fast + asset["src"]:
         try:
             data = PROVIDERS[prov](sym, tf, n_bars)
-            young = asset.get("main") and prov in ("mexc", "okx") and tf >= 1440 and len(data) < 0.6 * n_bars
-            if len(data) >= 20 and not young:            # a newly listed contract falls back to longer history
+            if len(data) >= 20:
                 return data, prov
             err = f"{prov}: only {len(data)} candles"
         except Exception as e:  # noqa: BLE001
@@ -473,159 +493,6 @@ def quarter_index(ts_ms, cyc):
     return q
 
 
-# ───────────────────────────── MMXM MODEL ─────────────────────────────
-def _flip(b):
-    """mirror a candle, so the sell model can reuse the buy model logic"""
-    return (-b[0], -b[2], -b[1], -b[3])
-
-
-def _pivot(x, i, p, high):
-    if i - p < 0 or i + p >= len(x):
-        return False
-    w = x[i - p:i + p + 1]
-    return x[i] == (max(w) if high else min(w))
-
-
-def htf_pda(htf, htf_tf, t_ms, low, bull):
-    """discount (buy) / premium (sell) PD arrays of the higher timeframe tapped by the terminus candle.
-    Only higher-timeframe candles already CLOSED when the terminus opened are used (no look-ahead)."""
-    if not htf:
-        return []
-    keys = [k for k in sorted(htf) if bar_end(k, htf_tf) <= t_ms][-200:]
-    b = [htf[k] if bull else _flip(htf[k]) for k in keys]
-    n = len(b)
-    if n < 10:
-        return []
-    low = low if bull else -low
-    H, L, C = [x[1] for x in b], [x[2] for x in b], [x[3] for x in b]
-    avg = sum(h - l for h, l in zip(H[-50:], L[-50:])) / len(H[-50:])
-    hits = []
-
-    def add(name, lo, hi):
-        lo, hi = (lo, hi) if bull else (-hi, -lo)
-        hits.append((name, lo, hi))
-
-    for j in range(2, n):
-        if L[j] <= H[j - 2]:
-            continue
-        if min(C[j:]) >= H[j - 2] and H[j - 2] <= low <= L[j]:
-            add("FVG", H[j - 2], L[j])
-        k = j - 2                                                  # order block = opposing candle before the gap
-        if b[k][3] < b[k][0] and min(C[k + 1:]) >= L[k] and L[k] <= low <= H[k]:
-            add("OB", L[k], H[k])
-    lows = []
-    for j in range(2, n - 2):
-        if _pivot(L, j, 2, False) and min(L[j + 1:]) >= L[j]:      # still untouched = external liquidity
-            lows.append(L[j])
-    for x in lows:
-        if low < x:
-            eq = any(y != x and abs(y - x) <= 0.1 * avg for y in lows)
-            add("EQL/EQH" if eq else "old low" if bull else "old high", x, x)
-    return hits[-3:]
-
-
-def mm_model(bars, ts, htf, htf_tf, bull):
-    """Market Maker Buy (bull) / Sell model on the closed candles `bars`. None = no model."""
-    b = bars if bull else [_flip(x) for x in bars]
-    n = len(b)
-    p = MM_PIVOT
-    w0 = max(0, n - MM_LOOKBACK)
-    if n - w0 < 30:
-        return None
-    O, H, L, C = ([x[k] for x in b] for k in range(4))
-    t = min(range(w0, n), key=lambda i: (L[i], -i))                # terminus / smart money reversal
-    h = max(range(w0, t + 1), key=lambda i: H[i])                  # original consolidation extreme
-    if t - h < 2 * p + 2:
-        return None
-    och, ocl = H[h], min(L[max(w0, h - MM_OC_LEN):h + 1])
-    rng = och - L[t]
-    if rng <= 0 or not any(C[i] < ocl for i in range(h + 1, t + 1)):
-        return None
-    ph = [i for i in range(h + 1, t) if _pivot(H, i, p, True) and H[i] < och]
-    if not ph:
-        return None
-    ret = [i for i in ph if H[i] >= ocl]                           # return to the O.C.
-    red = []
-    for i in ph:                                                   # re-distributions: lower highs under the O.C.
-        if H[i] < ocl and (not red or H[i] < H[red[-1]]):
-            red.append(i)
-    lrh = H[ph[-1]]                                                # high of the lowest re-distribution
-    mss = next((i for i in range(t + 1, n) if C[i] > lrh), None)
-    ssl = next((L[i] for i in range(t - 1, w0, -1) if _pivot(L, i, p, False) and L[i] > L[t]), None)
-
-    lrb, reacc = None, []
-    for i in range(t + 1, n - p):
-        if not _pivot(L, i, p, False) or L[i] <= L[t]:
-            continue
-        if mss is None or i < mss:
-            lrb = lrb if lrb is not None else i
-        elif len(reacc) < 2 and (not reacc or (L[i] > L[reacc[-1]] and max(H[reacc[-1]:i]) > max(H[mss:reacc[-1] + 1]))):
-            reacc.append(i)
-    oc_hit = next((i for i in range(t + 1, n) if H[i] >= och), None)
-
-    zones = []                                                     # up-close candle of each re-distribution high
-    for i in ph:
-        k = next((k for k in range(i, max(h, i - 5), -1) if C[k] > O[k]), None)
-        if k is not None:
-            zones.append((L[k], H[k]))
-    fvg = None                                                     # latest open gap of the right side
-    for j in range(n - 1, t + 1, -1):
-        if L[j] > H[j - 2] and min(L[j:]) > H[j - 2]:
-            fvg = (H[j - 2], L[j])
-            break
-    trusted = bool(fvg) and any(fvg[0] <= zh and fvg[1] >= zl for zl, zh in zones)
-    irl = None                                                     # nearest internal liquidity (gap) ahead
-    for j in range(h + 2, t + 1):
-        if H[j] < L[j - 2] and max(C[j:]) < L[j - 2] and L[j - 2] > C[-1]:
-            gap = (max(H[j], C[-1]), L[j - 2])
-            if irl is None or gap[0] < irl[0]:
-                irl = gap
-
-    first = (L[reacc[0]] - L[t]) / rng if reacc else None
-    pos = first if first is not None else (max(H[t:]) - L[t]) / rng
-    expect = 1 if pos >= 0.5 else 2
-    if oc_hit is not None:
-        phase = "repriced to O.C."
-    elif reacc:
-        phase = f"re-{'accumulation' if bull else 'distribution'} {len(reacc)}"
-    elif mss is not None:
-        phase = "MSS"
-    else:
-        phase = f"low risk {'buy' if bull else 'sell'}" if lrb is not None else "smart money reversal"
-
-    def px(v):
-        return None if v is None else v if bull else -v
-
-    def zn(z):
-        return None if z is None else z if bull else (-z[1], -z[0])
-
-    events = {}                                                    # name -> candle index where it became known
-    if mss is not None:
-        events["MSS"] = mss
-    for k, i in enumerate(reacc):
-        events[f"re-{'accumulation' if bull else 'distribution'} {k + 1}"] = i + p
-    if oc_hit is not None and mss is not None:
-        events["reprice to O.C."] = oc_hit
-    return {"bull": bull, "t_ts": ts[t], "terminus": px(L[t]), "oc": px(och), "eq": px(L[t] + rng / 2), "ssl": px(ssl),
-            "mss_level": px(lrh), "mss": mss is not None, "stages_left": len(red), "return_oc": bool(ret),
-            "expect": expect, "phase": phase, "fvg": zn(fvg), "trusted": trusted, "irl": zn(irl),
-            "pos": (C[-1] - L[t]) / rng, "pda": htf_pda(htf, htf_tf, ts[t], px(L[t]), bull), "events": events}
-
-
-def mm_text(m, tf):
-    z = lambda a: f"{a[0]:g}–{a[1]:g}"
-    bull = m["bull"]
-    htf = MM_HTF.get(tf)
-    pda = ", ".join(f"{nm} {z((lo, hi))}" if lo != hi else f"{nm} {lo:g}" for nm, lo, hi in m["pda"]) or "none"
-    draw = (f"IRL {z(m['irl'])} → " if m["irl"] else "") + f"ERL {m['oc']:g}"
-    return (f"{'MMBM' if bull else 'MMSM'} · {m['phase']} · {tf_name(tf)} model\n"
-            f"{tf_name(htf) if htf else 'HTF'} PDA: {pda}\n"
-            f"Terminus {m['terminus']:g}" + (f" (ERL swept {m['ssl']:g})" if m["ssl"] is not None else "") + "\n"
-            f"MSS {m['mss_level']:g} {'✅' if m['mss'] else '⏳'} · draw {draw}\n"
-            f"Range position {m['pos']:.0%} · left side stages {m['stages_left']} · right side expect {m['expect']}"
-            + (f"\nFVG {z(m['fvg'])}{' (overlaps left side = trusted)' if m['trusted'] else ''}" if m["fvg"] else ""))
-
-
 # ───────────────────────────── SMT ENGINE ─────────────────────────────
 def upd(arr, i, v, is_high):
     if v is None:
@@ -669,6 +536,14 @@ def tcisd_level(bars, sw, bull):
     return bars[s if TCISD_LEVEL == "sequence" else e][0]
 
 
+def levels_text(e):
+    """invalidation + standard deviation prices for the alert text"""
+    side = "below" if e["bull"] else "above"
+    how = "close" if INVALIDATE_BY_CLOSE else "wick"
+    sd = " | ".join(f"{k:g}: {e['level'] + (e['lv'] - e['level']) * k:g}" for k in SD_LEVELS if k < 0)
+    return f"Invalidation: {how} {side} {e['lv']:g}\nSD from TCISD: {sd}"
+
+
 def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
     """
     Live version, same rules as the indicator: re-checked on every CLOSED candle.
@@ -678,7 +553,6 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
     # never judge a candle that one of the three feeds has not delivered yet (avoids false SMT)
     last_ts = min(max(d) for d in data)
     events = []
-    smts = {}                                     # (bull, extreme time) -> valid SMT, used by the MMXM stage alerts
     for cyc in cycles:
         sec = CYCLE_SEC[cyc] if not (cyc == "Week" and REMAP_4H) else 604800
         if sec / (tf * 60) < MIN_BARS_PER_QUARTER:
@@ -697,7 +571,6 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
             emit(ts, key + "|cancel", f"❌ Removed: {what}\n{why}", parent=key)
 
         def drop(ts, e, why, whole_smt=True):
-            smts.pop((e["bull"], e.get("sw_ts")), None)
             if e["tc_key"]:
                 cancel(ts, e["tc_key"], f"{e['name']} TCISD", why)
             if whole_smt and e["sent"]:
@@ -705,52 +578,11 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
             if e in entries:
                 entries.remove(e)
 
-        def mmxm(e, i):
-            """MMXM for the confirming candle i: the 4 steps + PD array info (dealing range, FVG, order block, OTE)"""
-            bull, c, o = e["bull"], bars[i][3], bars[i][0]
-            out = {"ok": False, "pd": False, "fvg": None, "ob": None, "ote": None, "eq": None}
-            if mc_hi is None or mc_lo is None:
-                return {**out, "why": "no Q1 defining range"}
-            sweep = mp_lo if bull else mp_hi
-            swept = sweep is not None and ((sweep < mc_lo) if bull else (sweep > mc_hi))
-            prev = [abs(b[3] - b[0]) for b in bars[max(0, i - DISPLACEMENT_BARS):i]]
-            disp = bool(prev) and abs(c - o) > sum(prev) / len(prev)
-            room = (c < mc_hi) if bull else (c > mc_lo)
-            out.update(lo=mc_lo, hi=mc_hi, target=mc_hi if bull else mc_lo, sweep=sweep)
-            sw = e["sw"]
-            if sweep is not None:                                    # dealing range = sweep -> far side of the Q1 range
-                out["eq"] = (sweep + mc_hi) / 2 if bull else (mc_lo + sweep) / 2
-                out["pd"] = c < out["eq"] if bull else c > out["eq"]
-                ext = max(b[1] for b in bars[sw:i + 1]) if bull else min(b[2] for b in bars[sw:i + 1])
-                a, b = (ext - 0.79 * (ext - sweep), ext - 0.62 * (ext - sweep)) if bull else (ext + 0.62 * (sweep - ext), ext + 0.79 * (sweep - ext))
-                out["ote"] = (min(a, b), max(a, b))                  # 62-79% retrace of the reversal leg
-            for j in range(i, max(sw + 1, 2) - 1, -1):               # latest fair value gap inside the reversal leg
-                lo_, hi_ = (bars[j - 2][1], bars[j][2]) if bull else (bars[j][1], bars[j - 2][2])
-                if hi_ > lo_:
-                    out["fvg"] = (lo_, hi_)
-                    break
-            for k in range(i, sw - 1, -1):                           # order block = last opposing candle before / at the swing
-                if (bars[k][3] < bars[k][0]) if bull else (bars[k][3] > bars[k][0]):
-                    out["ob"] = (bars[k][2], bars[k][1])
-                    break
-            model = mm_model(bars[:i + 1], bar_ts[:i + 1], HTF_DATA.get((set_name, tf)), MM_HTF.get(tf), bull)
-            out["model"] = model
-            no_pda = MMXM_REQUIRE_HTF_PDA and MM_HTF.get(tf) and not (model and model["pda"])
-            why = ("" if swept else f"Q1 range {'low' if bull else 'high'} not swept") or ("" if disp else "no displacement") \
-                or ("" if room else "price already past the range") \
-                or ("" if out["pd"] or not MMXM_REQUIRE_PD else f"not in {'discount' if bull else 'premium'}") \
-                or ("" if out["fvg"] or not MMXM_REQUIRE_FVG else "no FVG in the reversal leg") \
-                or ("no HTF PD array at the reversal" if no_pda else "")
-            out.update(ok=not why, why=why)
-            return out
-
-        def blocked_by(ts, e, i, mm):
+        def blocked_by(ts, e, i):
             """name of the first noise filter that rejects this confirmation, or None"""
             bull, c = e["bull"], bars[i][3]
             if FILTER_QUARTERS and e["q"] not in ALLOWED_QUARTERS:
                 return f"quarter Q{e['q']}"
-            if FILTER_MMXM and not mm["ok"]:
-                return f"no MMXM: {mm['why']}"
             if FILTER_ONE_PER_QUARTER and q_start in fired:
                 return "already one signal this quarter"
             if FILTER_TCISD_TRUE_OPEN:     # only the TCISD level counts, the confirming close may go through True Open
@@ -773,33 +605,18 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
                     return "no higher-cycle SMT in the same direction"
             return None
 
-        def full_mmxm(e):
-            """(stop, target, "") from the MMXM model at the current candle, or (None, None, reason)"""
-            m = mm_model(bars, bar_ts, HTF_DATA.get((set_name, tf)), MM_HTF.get(tf), e["bull"])
-            why = ("no model" if not m else "no higher-timeframe PD array" if not m["pda"] else "no MSS yet" if not m["mss"]
-                   else "already repriced to O.C." if m["phase"] == "repriced to O.C." else "")
-            if why:
-                return None, None, why
-            stop, target, entry = m["terminus"], m["oc"], bars[-1][3]
-            if not (stop < entry < target if e["bull"] else target < entry < stop):
-                return None, None, "entry outside stop-target range"
-            return stop, target, ""
-
-        def record(ts, e, i, why, mm, plan=None):
+        def record(ts, e, i, why):
             rid = f"{e['key']}|{e['sw_ts']}"
             # entry = the latest close at the moment the bot can know about the signal (realistic when it is late)
             entry, stop = bars[-1][3], e["lv"]
             target = e["level"] + (stop - e["level"]) * TARGET_SD
-            if plan:
-                stop, target = plan
             missed = not (stop < entry < target) if e["bull"] else not (target < entry < stop)
             RECORDS.setdefault(rid, {
                 "id": rid, "known_ms": bar_end(ts, tf), "confirm_ms": bar_end(bar_ts[i], tf), "tf": tf, "set": set_name, "asset": names[0], "cycle": cyc,
                 "quarter": e["q"], "side": "bull" if e["bull"] else "bear", "status": "filtered" if why else "signal",
                 "reason": why or "", "late_candles": len(bars) - 1 - i, "tcisd": f"{e['level']:g}",
                 "entry": f"{entry:g}", "stop": f"{stop:g}", "target": f"{target:g}",
-                "result": "missed" if missed else "open", "result_ms": "", "mae": "", "max_sd": "",
-                "mmxm": "yes" if mm["ok"] else "no", "mm_pd": "yes" if mm["pd"] else "no", "mm_fvg": "yes" if mm["fvg"] else "no", "mm_target": f"{mm['target']:g}" if mm.get("target") is not None else "", "mm_why": mm.get("why", "")})
+                "result": "missed" if missed else "open", "result_ms": "", "mae": "", "max_sd": ""})
 
         def check_tcisd(ts, e, i):
             """confirm on a close through the level, within TCISD_BARS of the swing"""
@@ -809,17 +626,9 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
             if TCISD_BARS and i - e["sw"] > TCISD_BARS:
                 e["level"] = None
             elif (c > e["level"]) if e["bull"] else (c < e["level"]):
-                mm = mmxm(e, i)
-                why = blocked_by(ts, e, i, mm)   # the first body break decides
-                plan = None
-                if FULL_MMXM and not why:
-                    stop_, target_, why_ = full_mmxm(e)
-                    if why_:
-                        why = f"full MMXM: {why_}"
-                    else:
-                        plan = (stop_, target_)
+                why = blocked_by(ts, e, i)       # the first body break decides
                 if LOG_SIGNALS and e["sent"] and bar_end(ts, tf) >= min_event_ms:
-                    record(ts, e, i, why, mm, plan)
+                    record(ts, e, i, why)
                 if why:
                     if bar_end(ts, tf) >= min_event_ms:
                         log(f"   filtered {set_name} {e.get('name', label)}: {why}")
@@ -834,22 +643,10 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
                         chart = {"bars": bars[s0:i + 1], "ts": bar_ts[s0:i + 1], "tf": tf,
                                  "sw_ts": e["sw_ts"], "t_conf": bar_ts[i], "lv": e["lv"], "tcisd": e["level"],
                                  "true_open": true_open, "q_start": q_start, "bull": e["bull"],
-                                 "cycle": cyc, "set": set_name, "title": f"{names[0]} · {e['name']}"}
-                    mm_line = ""
-                    if plan:
-                        rr = abs(plan[1] - bars[-1][3]) / abs(bars[-1][3] - plan[0])
-                        mm_line = (f"\n\nFULL MMXM (paper trade)\n{'BUY' if e['bull'] else 'SELL'} near {bars[-1][3]:g}"
-                                   f"\nStop {plan[0]:g}\nTarget {plan[1]:g} (O.C.)\nRR {rr:.2f}")
-                    elif MMXM_TAG:
-                        z = lambda t: f"{t[0]:g}–{t[1]:g}" if t else "—"
-                        mm_line = (f"\nMMXM ✅ swept Q1 {'low' if e['bull'] else 'high'} {mm['sweep']:g} · range {mm['lo']:g}–{mm['hi']:g} "
-                                   f"· target {mm['target']:g}" if mm["ok"] else f"\nMMXM — {mm['why']}")
-                        if mm.get("eq") is not None:
-                            mm_line += (f"\n{'Discount' if e['bull'] else 'Premium'} {'✅' if mm['pd'] else '❌'} (dealing EQ {mm['eq']:g}) · "
-                                        f"FVG {z(mm['fvg'])} · OB {z(mm['ob'])} · OTE {z(mm['ote'])}")
-                        if mm.get("model"):
-                            mm_line += "\n" + mm_text(mm["model"], tf)
-                    emit(ts, e["tc_key"], f"{icon} {e['name']} SMT + TCISD confirmed (live)\n{e['info']}\n{names[0]} closed through {e['level']:g}{mm_line}",
+                                 "cycle": cyc, "set": set_name, "title": f"{set_name} · {e['name']} SMT + TCISD",
+                                 "names": names, "prev_q_start": prev_q_start,
+                                 "others": [{t: v for t, v in d.items() if t <= bar_ts[i]} for d in data]}
+                    emit(ts, e["tc_key"], f"{icon} {e['name']} SMT + TCISD confirmed (live)\n{e['info']}\n{names[0]} closed through {e['level']:g}\n{levels_text(e)}",
                          chart=chart)
                 e["level"] = None
 
@@ -861,7 +658,7 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
         live = {"bear": None, "bull": None}
         count = {"bear": 0, "bull": 0}
         last_q, q_start, true_open, need_to = None, None, None, False
-        p_start = mc_hi = mc_lo = mp_hi = mp_lo = None   # MMXM: cycle start, Q1 defining range, extremes after Q1
+        prev_q_start = None
         chi = clo = None                         # (price, bar index, ts) of the quarter's extremes
 
         for ts in grid:
@@ -878,10 +675,7 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
                         true_open, need_to = None, False
                     elif q == 1:
                         need_to = True
-                last_q, q_start = q, ts
-                if q == 0:
-                    p_start = ts
-                    mc_hi = mc_lo = mp_hi = mp_lo = None
+                prev_q_start, last_q, q_start = q_start, q, ts
 
             ref = data[0].get(ts)
             i = None
@@ -892,13 +686,6 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
                 o, h, l, c = ref
                 if need_to:
                     true_open, need_to = o, False
-                if q == 0:                                   # Q1: only the last 2/3 counts (DFR)
-                    if p_start is not None and ts >= p_start + sec * 1000 / 3:
-                        mc_hi = h if mc_hi is None else max(mc_hi, h)
-                        mc_lo = l if mc_lo is None else min(mc_lo, l)
-                elif mc_hi is not None:                      # after Q1: did price sweep the range?
-                    mp_hi = h if mp_hi is None else max(mp_hi, h)
-                    mp_lo = l if mp_lo is None else min(mp_lo, l)
                 # 1) invalidation, 2) pending TCISD
                 for e in list(entries):
                     if e["bull"]:
@@ -964,42 +751,11 @@ def detect_set(set_name, names, data, now_ms, lookback, tf, cycles):
                          f"{'🟢 Bullish' if bull else '🔴 Bearish'} {typ} · {label} Q{q + 1} {'low' if bull else 'high'} (live)\n"
                          f"{split_names(cur[which], prv[which], not bull, names)}\n"
                          f"{names[0]} {'below' if bull else 'above'} True Open {true_open:g}")
-                if e["sent"]:
-                    w_ = wick if hw else body         # which values diverge: wicks or bodies
-                    info_ = (f"{typ}\n{split_names(cur[w_], prv[w_], not bull, names)}\n"    # latest reading, same as the chart
-                             f"{names[0]} {'below' if bull else 'above'} True Open {true_open:g}")
-                    smts[(bull, e["sw_ts"])] = (e["name"], info_, {"wick": w_ in (0, 1), "prv": list(prv[w_]),
-                                                                       "cur": list(cur[w_]), "q_start": q_start})
                 # the swing candle can confirm too, if its body closes through the level
                 if moved:
                     for j in range(e["sw"], i + 1):
                         check_tcisd(ts, e, j)
             hist.append((bar_end(ts, tf), {e["bull"] for e in entries if e["sent"]}))
-        # MMXM stage alerts: only models that started at a HTF PD array, only fresh events
-        if SEND_MMXM_STAGES and bars:
-            for bull in (True, False):
-                if not (SEND_BULLISH if bull else SEND_BEARISH):
-                    continue
-                m = mm_model(bars, bar_ts, HTF_DATA.get((set_name, tf)), MM_HTF.get(tf), bull)
-                if not m or not m["pda"]:
-                    continue
-                near = [(abs(t - m["t_ts"]), v) for (b_, t), v in smts.items()
-                        if b_ == bull and abs(t - m["t_ts"]) <= SMT_NEAR_BARS * tf * 60_000]
-                if COMBINE_SMT and not near:
-                    log(f"   MMXM {set_name} {tf_name(tf)} {'MMBM' if bull else 'MMSM'}: no SMT at the reversal, not sent")
-                    continue
-                smt = min(near)[1] if near else None
-                smt_line = f"\nSMT ✅ {smt[0]} · {smt[1]}" if smt else ""
-                pic = None
-                if SEND_CHART and smt:
-                    pic = mm_chart_data(data, names, bars, bar_ts, m, smt[2], tf,
-                                        f"{set_name} · {'MMBM' if bull else 'MMSM'} + {smt[0]} SMT")
-                for name, j in m["events"].items():
-                    if len(bars) - 1 - j > MAX_ALERT_DELAY_CANDLES:
-                        continue
-                    events.append({"ts": bar_ts[j], "key": f"{set_name}|{tf}|mm|{bull}|{m['t_ts']}|{name}",
-                                   "parent": None, "chart": pic,
-                                   "text": f"{'🔵' if bull else '🟠'} {'SMT + ' if smt else ''}MMXM {name} · {set_name} {names[0]}\n{mm_text(m, tf)}{mm_plan(m)}{smt_line}"})
         # status for the Actions log: which SMTs are still waiting, and why
         if bars:
             for e in entries:
@@ -1195,12 +951,16 @@ def resample(data, kind):
 def get_candles(asset, ctf, n_bars):
     """n_bars candles of candle size ctf for one asset: fetched directly, or built from 1H / 1D candles"""
     base, kind, mult = {240: (60, "4h", 4), 10080: (1440, "1w", 7), 43200: (1440, "1m", 31)}.get(ctf, (ctf, None, 1))
-    crypto = [p for p, s in asset.get("fast", []) if p in ("hyperliquid", "mexc", "okx") and not s.startswith("xyz:")]
+    crypto = [p for p, s in asset.get("fast", []) if p in ("hyperliquid", "mexc") and not s.startswith("xyz:")]
     if ctf == 240 and crypto:
         if crypto[0] == "hyperliquid":
             base, kind, mult = 240, None, 1      # native 4H candles (00:00 UTC), same as the TradingView chart
         else:
             base, kind, mult = 60, "4hu", 4      # MEXC: build the same 00:00 UTC 4H candles from 1H
+    if ctf == 240 and asset["src"][0][0] == "twelve":
+        d, src = fetch_cached(asset, n_bars + 10, 240)       # native 4H candles
+        if d is not None:
+            return d, src                                    # if it fails: build from 1H below
     # Quad (monthly) needs years of history, more than Hyperliquid has for the indices: Yahoo only
     d, src = fetch_cached(asset, n_bars * mult + 10, base, use_fast=ctf != 43200)
     if d is None:
@@ -1214,25 +974,61 @@ def chart_needs_fetch(c):
 
 
 def chart_view(c, cache, need):
-    """pick the candles to draw: the chart candle size of the cycle (fallback: the analysis candles of the alert)"""
+    """candles to draw for every asset of the set, in the chart candle size of the cycle
+    (fallback: the analysis candles of the alert). Returns (reference bars, times, tf, candles per asset)."""
     ctf = CHART_TF.get(c["cycle"], c["tf"])
     if not chart_needs_fetch(c):
-        return c["bars"], c["ts"], c["tf"]
-    key = (c["set"], ctf)
-    if key not in cache:
-        cache[key] = get_candles(SETS[c["set"]][0], ctf, need[key])
-        log(f"   chart {c['set']} {CHART_TF_NAME.get(ctf, ctf)}: " + (f"{len(cache[key][0])} candles via {cache[key][1]}" if cache[key][0] else f"failed ({cache[key][1]})"))
-    data = cache[key][0]
-    if data:
-        keys = [k for k in sorted(data) if k <= c["t_conf"]][-CHART_BARS.get(c["cycle"], 80):]
+        return c["bars"], c["ts"], c["tf"], c["others"]
+    datas = []
+    for n, asset in enumerate(SETS[c["set"]]):
+        key = (c["set"], ctf, n)
+        if key not in cache:
+            cache[key] = get_candles(asset, ctf, need[(c["set"], ctf)])
+            log(f"   chart {asset['name']} {CHART_TF_NAME.get(ctf, ctf)}: " + (f"{len(cache[key][0])} candles via {cache[key][1]}" if cache[key][0] else f"failed ({cache[key][1]})"))
+        datas.append(cache[key][0])
+    ref = datas[0]
+    if ref:
+        keys = [k for k in sorted(ref) if k <= c["t_conf"]][-CHART_BARS.get(c["cycle"], 80):]
         if len(keys) >= 10:
-            return [data[k] for k in keys], keys, ctf
+            return [ref[k] for k in keys], keys, ctf, [d or c["others"][n] for n, d in enumerate(datas)]
     log("   chart: using the analysis candles instead (chart candles not available)")
-    return c["bars"], c["ts"], c["tf"]
+    return c["bars"], c["ts"], c["tf"], c["others"]
+
+
+def smt_points(c):
+    """per asset: (previous quarter extreme, current quarter extreme, swept?) as ((time, price), (time, price), bool)"""
+    bull, p0, q0 = c["bull"], c["prev_q_start"], c["q_start"]
+    if p0 is None:
+        return [None] * len(c["others"])
+
+    def run(col):
+        out = []
+        for d in c["others"]:
+            def val(t):
+                o, h, l, cl = d[t]
+                if col == "wick":
+                    return l if bull else h
+                return min(o, cl) if bull else max(o, cl)
+            prev = [t for t in d if p0 <= t < q0]
+            cur = [t for t in d if t >= q0]
+            if not prev or not cur:
+                out.append(None)
+                continue
+            pick = min if bull else max
+            a, b = pick(prev, key=val), pick(cur, key=val)
+            swept = val(b) < val(a) if bull else val(b) > val(a)
+            out.append(((a, val(a)), (b, val(b)), swept))
+        return out
+
+    wick = run("wick")
+    if len({x[2] for x in wick if x}) == 2:      # some swept, some held
+        return wick
+    return run("body")                           # hidden SMT: only the bodies diverge
 
 
 def render_chart(c):
-    """candlestick PNG (bytes) of the reference asset: True Open, SMT extreme, TCISD level, swing + confirmation candle"""
+    """PNG (bytes): one panel per asset with the SMT lines; the first panel also has
+    True Open, TCISD, invalidation and the standard deviation levels counted from TCISD"""
     try:
         import io
         import matplotlib
@@ -1243,84 +1039,93 @@ def render_chart(c):
         log("chart skipped (matplotlib not installed):", e)
         return None
     try:
-        bars, ts, n = c["bars"], c["ts"], len(c["bars"])
-        bull = c["bull"]
-
-        def idx_at(t):                      # chart candle that contains time t
-            return max(0, max((k for k in range(n) if ts[k] <= t), default=0))
-        sw = idx_at(c["sw_ts"])
+        ts, n, bull = c["ts"], len(c["bars"]), c["bull"]
+        names, panels = c["names"], c["panels"]
         bg, fg, grid, up, dn = "#131722", "#d1d4dc", "#2a2e39", "#26a69a", "#ef5350"
-        fig, ax = plt.subplots(figsize=(11, 5.6), dpi=110)
+        gold, red = "#f5c542", "#ff5252"
+        rows = len(names)
+        fig, axes = plt.subplots(rows, 1, figsize=(11, 6 + 2.7 * (rows - 1)), dpi=110, sharex=True,
+                                 squeeze=False, gridspec_kw={"height_ratios": [2.2] + [1] * (rows - 1)})
+        axes = [a[0] for a in axes]
         fig.patch.set_facecolor(bg)
-        ax.set_facecolor(bg)
+        step_ms = c["tf"] * 60_000
 
-        ys = [b[1] for b in bars] + [b[2] for b in bars]
-        for v in (c["lv"], c["tcisd"], c["true_open"]):
-            if v is not None:
-                ys.append(v)
-        lo, hi = min(ys), max(ys)
-        sd = []                              # (level, price); levels far outside the candles are left out
-        if SHOW_SD and c["tcisd"] is not None and c["lv"] != c["tcisd"]:
-            span = hi - lo
-            for k in SD_LEVELS:
-                y = c["tcisd"] + (c["lv"] - c["tcisd"]) * k
-                if lo - span <= y <= hi + span:
-                    sd.append((k, y))
-            ys += [y for _, y in sd]
+        def pos(t):                          # x position of time t (None = left of the chart)
+            k = bisect.bisect_right(ts, t) - 1
+            return k if k >= 0 else None
+
+        points = smt_points(c)
+        for a, ax in enumerate(axes):
+            ax.set_facecolor(bg)
+            candles = [(k, c["bars"][k]) for k in range(n)] if a == 0 else \
+                      [(pos(t), v) for t, v in sorted(panels[a].items()) if ts[0] <= t < ts[-1] + step_ms]
+            ys = [v for _, b in candles for v in (b[1], b[2])]
+            sd = []
+            if a == 0:
+                if SHOW_SD and c["lv"] != c["tcisd"]:
+                    sd = [(k, c["tcisd"] + (c["lv"] - c["tcisd"]) * k) for k in SD_LEVELS if k < 0]
+                ys += [y for _, y in sd]
+                ys += [v for v in (c["lv"], c["tcisd"], c["true_open"]) if v is not None]
+            pt = points[a]
+            if pt:
+                ys += [pt[0][1], pt[1][1]]
+            if not ys:
+                ax.set_title(f"{names[a]} (no candles)", color=fg, fontsize=10, loc="left")
+                continue
             lo, hi = min(ys), max(ys)
-        pad = (hi - lo) * 0.08 or 1.0
-        min_body = (hi - lo) * 0.002
+            pad = (hi - lo) * 0.1 or 1.0
+            min_body = (hi - lo) * 0.002
+            for k, (o, h, l, cl) in candles:
+                col = up if cl >= o else dn
+                ax.vlines(k, l, h, color=col, linewidth=1)
+                ax.add_patch(Rectangle((k - 0.32, min(o, cl)), 0.64, max(abs(cl - o), min_body), color=col, linewidth=0))
 
-        for k, (o, h, l, cl) in enumerate(bars):
-            col = up if cl >= o else dn
-            ax.vlines(k, l, h, color=col, linewidth=1)
-            ax.add_patch(Rectangle((k - 0.32, min(o, cl)), 0.64, max(abs(cl - o), min_body), color=col, linewidth=0))
+            q_ix = pos(c["q_start"])
+            if q_ix is not None:
+                ax.axvline(q_ix, color="#787b86", linestyle=":", linewidth=1)
 
-        def hline(y, color, label, x0=0, style="--"):
-            if y is None:
-                return
-            ax.hlines(y, x0, n - 1, colors=color, linestyles=style, linewidth=1.2)
-            ax.text(n - 0.4, y, f" {label} {y:g}", color=color, va="center", ha="left", fontsize=8)
+            if a == 0:
+                def hline(y, color, label, style="--", width=1.2):
+                    if y is None:
+                        return
+                    ax.hlines(y, 0, n - 1, colors=color, linestyles=style, linewidth=width)
+                    ax.text(n - 0.4, y, f" {label} {y:g}", color=color, va="center", ha="left", fontsize=8)
+                hline(c["true_open"], "#b2b5be", "True Open", ":")
+                hline(c["tcisd"], "#ff9800", "TCISD 0", "-")
+                hline(c["lv"], red, "Invalidation (SD 1)", "-", 1.6)
+                x1 = n + max(20, 0.24 * n)       # SD column at the right edge, clear of the candles and labels
+                x2 = x1 + max(3, 0.04 * n)
+                for k, y in sd:
+                    ax.hlines(y, x1, x2, colors="#b388ff", linewidth=1.4)
+                    ax.text(x2 + 0.5, y, f"SD {k:g}  {y:g}", color="#b388ff", va="center", ha="left", fontsize=7.5)
+                ax.plot(n - 1, c["bars"][-1][3], marker="o", markersize=9, markerfacecolor="none", markeredgecolor="#ffffff")
 
-        if c["q_start"] is not None and ts and c["q_start"] >= ts[0]:
-            q_ix = idx_at(c["q_start"])
-            ax.axvline(q_ix, color="#787b86", linestyle=":", linewidth=1)
-            ax.text(q_ix, hi + pad * 0.85, " quarter start", color="#787b86", fontsize=8, va="top")
-        hline(c["true_open"], "#f5c542", "True Open")
-        hline(c["lv"], "#2ecc71" if bull else "#ff5252", "SMT low" if bull else "SMT high", sw)
-        hline(c["tcisd"], "#ff9800", "TCISD", max(0, sw - 1), style="-")
+            if pt:
+                (t1, y1), (t2, y2), swept = pt
+                x1, x2 = pos(t1), pos(t2)
+                if x1 is not None and x2 is not None:
+                    ax.plot([x1, x2], [y1, y2], color=gold, linewidth=2, marker="o", markersize=4)
+                    ax.annotate("swept" if swept else "held", (x2, y2), color=gold, fontsize=9, ha="center",
+                                va="top" if bull else "bottom", textcoords="offset points", xytext=(0, -6 if bull else 6))
 
-        if sd:                               # SD column in the right margin
-            x1 = n + 0.22 * n
-            x2 = x1 + max(3.0, 0.05 * n)
-            sy = [y for _, y in sd]
-            ax.add_patch(Rectangle((x1, min(sy)), x2 - x1, max(sy) - min(sy), facecolor="#787b86", alpha=0.18, linewidth=0))
-            for k, y in sd:
-                ax.hlines(y, x1, x2, colors="#9598a1", linewidth=1)
-                ax.text(x2 + 0.3, y, f"{k:g}  {y:g}", color="#9598a1", va="center", ha="left", fontsize=7)
-            ax.text(x1, max(sy) + pad * 0.25, "SD from TCISD", color="#9598a1", fontsize=7, ha="left", va="bottom")
+            ax.set_ylim(lo - pad, hi + pad)
+            ax.tick_params(colors=fg, labelsize=8)
+            ax.grid(color=grid, linewidth=0.5)
+            for sp in ax.spines.values():
+                sp.set_color(grid)
+            title = names[a]
+            if a == 0:
+                title = f"{c['title']} · {names[a]} · {CHART_TF_NAME.get(c['tf'], str(c['tf']) + 'm')} (NY time)"
+            ax.set_title(title, color=fg, fontsize=11, loc="left")
 
-        if sw < n - 1:
-            if bull:
-                ax.plot(sw, bars[sw][2] - pad * 0.3, marker="^", color="#2ecc71", markersize=9)
-            else:
-                ax.plot(sw, bars[sw][1] + pad * 0.3, marker="v", color="#ff5252", markersize=9)
-        ax.plot(n - 1, bars[-1][3], marker="o", markersize=9, markerfacecolor="none", markeredgecolor="#ffffff")
-
-        ax.set_xlim(-1, n + (max(18, n * 0.6) if sd else max(8, n * 0.22)))
-        ax.set_ylim(lo - pad, hi + pad)
-        step = max(1, n // 8)
-        idx = list(range(0, n, step))
+        axes[-1].set_xlim(-1, n + max(40, n * 0.48))
+        idx = list(range(0, n, max(1, n // 8)))
         fmt = "%Y-%m" if c["tf"] >= 43200 else "%y-%m-%d" if c["tf"] >= 10080 else "%m-%d" if c["tf"] >= 1440 else "%m-%d %H:%M"
-        ax.set_xticks(idx)
-        ax.set_xticklabels([datetime.fromtimestamp(ts[k] / 1000, tz=NY).strftime(fmt) for k in idx], rotation=30, ha="right")
-        ax.tick_params(colors=fg, labelsize=8)
-        ax.grid(color=grid, linewidth=0.5)
-        for sp in ax.spines.values():
-            sp.set_color(grid)
-        ax.set_title(f"{c['title']} · {CHART_TF_NAME.get(c['tf'], str(c['tf']) + 'm')} chart (NY time)", color=fg, fontsize=11, loc="left")
+        axes[-1].set_xticks(idx)
+        axes[-1].set_xticklabels([datetime.fromtimestamp(ts[k] / 1000, tz=NY).strftime(fmt) for k in idx], rotation=30, ha="right")
+        fig.tight_layout()
         buf = io.BytesIO()
-        fig.savefig(buf, format="png", facecolor=bg, bbox_inches="tight")
+        fig.savefig(buf, format="png", facecolor=bg)
         plt.close(fig)
         return buf.getvalue()
     except Exception as e:  # noqa: BLE001
@@ -1331,147 +1136,28 @@ def render_chart(c):
 def demo_chart():
     """fake chart, only used by --test to check that the picture works"""
     rnd = random.Random(7)
-    price, bars, ts = 100.0, [], []
     t0 = int(time.time() * 1000) // 300_000 * 300_000 - 60 * 300_000
-    for k in range(60):
-        o = price
-        cl = o + rnd.uniform(-0.6, 0.6) + (0.08 if k < 35 else -0.3)
-        h = max(o, cl) + rnd.uniform(0.05, 0.4)
-        l = min(o, cl) - rnd.uniform(0.05, 0.4)
-        bars.append((o, h, l, cl))
-        ts.append(t0 + k * 300_000)
-        price = cl
-    sw = max(range(len(bars)), key=lambda k: bars[k][1])
+    ts = [t0 + k * 300_000 for k in range(60)]
+    others = []
+    for start in (100.0, 50.0, 10.0):
+        price, d = start, {}
+        for k, t in enumerate(ts):
+            o = price
+            cl = o + start / 100 * (rnd.uniform(-0.6, 0.6) + (0.08 if k < 35 else -0.3))
+            d[t] = (o, max(o, cl) + start / 100 * rnd.uniform(0.05, 0.4), min(o, cl) - start / 100 * rnd.uniform(0.05, 0.4), cl)
+            price = cl
+        others.append(d)
+    bars = [others[0][t] for t in ts]
+    sw = max(range(25, 60), key=lambda k: bars[k][1])
     return {"bars": bars, "ts": ts, "tf": 5, "sw_ts": ts[sw], "t_conf": ts[-1], "lv": bars[sw][1], "tcisd": bars[sw][0],
-            "true_open": bars[10][0], "q_start": ts[8], "bull": False, "cycle": "Session", "set": "Set 2",
-            "title": "DEMO (not a real alert) · NDX"}
-
-
-def mm_entry(m):
-    """planned entry = first touch of the latest right-side FVG, invalidation = the reversal extreme.
-    None when there is no gap, the model is complete, or the gap is not between invalidation and target."""
-    if not m["fvg"] or m["phase"] == "repriced to O.C.":
-        return None
-    entry = m["fvg"][1] if m["bull"] else m["fvg"][0]
-    sl, tp = m["terminus"], m["oc"]
-    return entry if (sl < entry < tp if m["bull"] else tp < entry < sl) else None
-
-
-def mm_plan(m):
-    e = mm_entry(m)
-    if e is None:
-        return f"\nEntry — no valid zone · Invalidation {m['terminus']:g}"
-    rr = abs(m["oc"] - e) / abs(e - m["terminus"])
-    return (f"\nEntry (FVG limit) {e:g} · Invalidation: close {'below' if m['bull'] else 'above'} {m['terminus']:g}"
-            f" · Target {m['oc']:g} · RR {rr:.1f}")
-
-
-def mm_chart_data(data, names, bars, bar_ts, m, smt, tf, title):
-    """everything render_mm_chart needs: the two SMT points of every asset + the candles around the model"""
-    bull, q_start = m["bull"], smt["q_start"]
-
-    def val(k):                                  # the number the divergence was measured on
-        o, h, l, c = k
-        if smt["wick"]:
-            return l if bull else h
-        return min(o, c) if bull else max(o, c)
-
-    points = []
-    for d, pv, cv in zip(data, smt["prv"], smt["cur"]):
-        a_ = max((t for t, k in d.items() if t < q_start and val(k) == pv), default=None)
-        b_ = max((t for t, k in d.items() if t >= q_start and val(k) == cv), default=None)
-        points.append(((a_, pv), (b_, cv)))
-    t_ix = bar_ts.index(m["t_ts"])
-    first = min([t_ix - 50] + [bisect.bisect_left(bar_ts, a[0]) - 5 for a, _ in points if a[0] is not None])
-    first = max(0, first, len(bars) - 220)
-    return {"kind": "mm", "ts": bar_ts[first:], "bars": [[d.get(t) for t in bar_ts[first:]] for d in data],
-            "names": names, "points": points, "m": m, "tf": tf, "title": title}
-
-
-def render_mm_chart(c):
-    """PNG: asset 1 with the MMXM levels, the other assets below; the yellow line on each one is the SMT"""
-    try:
-        import io
-        import matplotlib
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-        from matplotlib.patches import Rectangle
-    except Exception as e:  # noqa: BLE001
-        log("chart skipped (matplotlib not installed):", e)
-        return None
-    try:
-        ts, m, n = c["ts"], c["m"], len(c["ts"])
-        rows = len(c["names"])
-        bg, fg, grid, up, dn = "#131722", "#d1d4dc", "#2a2e39", "#26a69a", "#ef5350"
-        fig, axes = plt.subplots(rows, 1, figsize=(11, 5.6 + 2.6 * (rows - 1)), dpi=110, sharex=True,
-                                 gridspec_kw={"height_ratios": [2.3] + [1] * (rows - 1)})
-        axes = [axes] if rows == 1 else list(axes)
-        fig.patch.set_facecolor(bg)
-        ix = {t: k for k, t in enumerate(ts)}
-        for a, (ax, name) in enumerate(zip(axes, c["names"])):
-            ax.set_facecolor(bg)
-            for k, b in enumerate(c["bars"][a]):
-                if b is None:
-                    continue
-                o, h, l, cl = b
-                col = up if cl >= o else dn
-                ax.vlines(k, l, h, color=col, linewidth=0.9)
-                ax.add_patch(Rectangle((k - 0.32, min(o, cl)), 0.64, abs(cl - o) or (h - l) * 0.03, color=col, linewidth=0))
-            (ta, va), (tb, vb) = c["points"][a]
-            if ta in ix and tb in ix:
-                ax.plot([ix[ta], ix[tb]], [va, vb], color="#f5c542", linewidth=1.8, marker="o", markersize=4)
-                swept = vb < va if m["bull"] else vb > va
-                ax.annotate("swept" if swept else "held", (ix[tb], vb), color="#f5c542", fontsize=9,
-                            xytext=(0, -13 if m["bull"] else 7), textcoords="offset points", ha="center")
-            ax.set_title(f"{c['title']} · {tf_name(c['tf'])} (NY time)" if a == 0 else name, color=fg, fontsize=10, loc="left")
-            ax.tick_params(colors=fg, labelsize=8)
-            ax.grid(color=grid, linewidth=0.5)
-            ax.margins(y=0.1)
-            for sp in ax.spines.values():
-                sp.set_color(grid)
-
-        ax = axes[0]
-        labels = c.get("labels") or ("Target (O.C.)", "MSS", "Invalidation")
-        entry = m["entry"] if "labels" in c else mm_entry(m)
-        levels = [(m["oc"], "#b388ff", labels[0], "--"), (m["mss_level"], "#ff9800", labels[1], ":"),
-                  (m["terminus"], "#ff5252", labels[2], "-")]
-        if "far" in m:
-            levels.append((m["far"], "#b388ff", f"Target {SWEEP_SD_FAR:g}", ":"))
-        if entry is not None:
-            levels.append((entry, "#ffffff", "Entry", "-"))
-        ys = [v for b in c["bars"][0] if b for v in (b[1], b[2])] + [lv[0] for lv in levels]
-        gap, last = (max(ys) - min(ys)) * 0.035, None
-        for y, col, label, style in sorted(levels, key=lambda lv: lv[0]):
-            ax.axhline(y, color=col, linestyle=style, linewidth=1.1)
-            last = y if last is None else max(y, last + gap)          # keep the labels from overlapping
-            ax.text(n + max(6, n * 0.05) + 1, last, f"{label} {y:g}", color=col, fontsize=8, va="center",
-                    bbox={"facecolor": bg, "edgecolor": "none", "pad": 1})
-        if entry is not None:                                          # risk (red) and reward (green) boxes
-            for y, col in ((m["terminus"], "#ff5252"), (m["oc"], "#26a69a")):
-                ax.add_patch(Rectangle((n - 0.5, min(entry, y)), max(6, n * 0.05), abs(y - entry), color=col, alpha=0.25, linewidth=0))
-        if m["fvg"]:
-            lo, hi = m["fvg"]
-            x0 = max(0, ix.get(m["t_ts"], 0))
-            ax.add_patch(Rectangle((x0, lo), n - x0, hi - lo, color="#2962ff", alpha=0.22, linewidth=0))
-            ax.text(x0 + 1, hi, "FVG", color="#82b1ff", fontsize=8, va="bottom")
-        ax.set_xlim(-1, n + max(30, n * 0.3))
-        step = max(1, n // 8)
-        axes[-1].set_xticks(range(0, n, step))
-        axes[-1].set_xticklabels([datetime.fromtimestamp(ts[k] / 1000, tz=NY).strftime("%m-%d %H:%M")
-                                  for k in range(0, n, step)], rotation=30, ha="right")
-        fig.tight_layout()
-        buf = io.BytesIO()
-        fig.savefig(buf, format="png", facecolor=bg, bbox_inches="tight")
-        plt.close(fig)
-        return buf.getvalue()
-    except Exception as e:  # noqa: BLE001
-        log("chart error:", type(e).__name__, e)
-        return None
+            "true_open": bars[25][0], "q_start": ts[25], "prev_q_start": ts[0], "bull": False, "cycle": "Day",
+            "set": "Set 1", "names": ["BTCUSD", "ETHUSD", "XRPUSD"], "others": others, "panels": others,
+            "title": "DEMO (not a real alert)"}
 
 
 # ───────────────────────────── SIGNAL LOG ─────────────────────────────
 CSV_FIELDS = ["id", "time_ny", "known_ms", "confirm_ms", "tf", "set", "asset", "cycle", "quarter", "side", "status", "reason",
-              "late_candles", "tcisd", "entry", "stop", "target", "result", "result_ms", "mae", "max_sd", "mmxm", "mm_pd", "mm_fvg", "mm_target", "mm_why"]
+              "late_candles", "tcisd", "entry", "stop", "target", "result", "result_ms", "mae", "max_sd"]
 
 
 def load_signals():
@@ -1527,169 +1213,6 @@ def save_signals(rows):
             w.writerow(r)
 
 
-# ───────────────────────────── 6H SWEEP STRATEGY ─────────────────────────────
-#   6H candles start at 18:00, 00:00, 06:00, 12:00 New York.
-#   sweep   = at least one asset of the set (not all) trades beyond the previous 6H high (sell) / low (buy)
-#   trigger = first 15m close through the TCISD level or the MSS level
-#   stop    = extreme of the sweep on the traded (first) asset
-#   target  = SD projection from the swing to the trigger level (-3.5, -4 also shown)
-SWEEP_TRIGGER = "first"          # "first" (TCISD or MSS, whichever closes first), "tcisd" or "mss"
-SWEEP_SD = -3.5                  # target used to score the result
-SWEEP_SD_FAR = -4.0              # second target shown in the alert
-SWEEP_CONFIRM_BARS = 10          # max 15m candles from the swing to the trigger
-MSS_PIVOT = 2                    # candles on each side of the swing that the MSS has to break
-MSS_SEARCH = 20                  # how far before the sweep swing to look for it
-
-
-def block_key(ts):
-    t = datetime.fromtimestamp(ts / 1000 + 21600, tz=NY)     # shifted so that 18:00 NY = 00:00
-    return f"{t:%Y%m%d}-{t.hour // 6}"
-
-
-def mss_level(bars, sw, bull):
-    """last swing high (buy) / swing low (sell) before the sweep extreme"""
-    col = 1 if bull else 2
-    for j in range(sw - MSS_PIVOT, max(MSS_PIVOT, sw - MSS_SEARCH) - 1, -1):
-        v = bars[j][col]
-        side = [bars[k][col] for k in range(j - MSS_PIVOT, j + MSS_PIVOT + 1) if k != j]
-        if j + MSS_PIVOT <= sw and (v > max(side) if bull else v < min(side)):
-            return v
-    return None
-
-
-def sweep6h(names, data, now_ms, trigger=None, tf=15):
-    """all signals in the candles of `data` (closed candles only), at most one per 6H block and side"""
-    trigger = trigger or SWEEP_TRIGGER
-    ref = data[0]
-    ts = [t for t in sorted(ref) if bar_end(t, tf) <= now_ms]
-    bars = [ref[t] for t in ts]
-    keys = [block_key(t) for t in ts]
-    hl, run = [], []                         # per asset: block -> [high, low] and the running (times, highs, lows)
-    for d in data:
-        m, rm = {}, {}
-        for t in sorted(d):
-            if bar_end(t, tf) > now_ms:
-                continue
-            c, k = d[t], block_key(t)
-            x = m.setdefault(k, [c[1], c[2]])
-            x[0], x[1] = max(x[0], c[1]), min(x[1], c[2])
-            times, highs, lows = rm.setdefault(k, ([], [], []))
-            times.append(t)
-            highs.append(x[0])
-            lows.append(x[1])
-        hl.append(m)
-        run.append(rm)
-    blocks = {}
-    for i, k in enumerate(keys):
-        blocks.setdefault(k, []).append(i)
-    order = list(blocks)
-    out = []
-    for n in range(2, len(order)):           # the very first block may be incomplete
-        key, prev = order[n], order[n - 1]
-        first, last = blocks[key][0], blocks[key][-1]
-        if any(prev not in m for m in hl):
-            continue
-        for bull in (False, True):
-            col = 2 if bull else 1
-            beyond = (lambda v, lv: v < lv) if bull else (lambda v, lv: v > lv)
-            sw = None
-            for i in range(first, min(len(ts), last + 1 + SWEEP_CONFIRM_BARS)):
-                v = bars[i][col]
-                if i <= last:
-                    if sw is None or beyond(v, bars[sw][col]):
-                        sw = i
-                elif beyond(v, bars[sw][col]):
-                    break                    # the swing was taken out after its block ended
-                if i - sw > SWEEP_CONFIRM_BARS:
-                    continue
-                upto = ts[min(i, last)]
-                swept = []
-                for name, m, rm in zip(names, hl, run):
-                    times, highs, lows = rm.get(key, ([], [], []))
-                    j = bisect.bisect_right(times, upto) - 1
-                    if j >= 0 and beyond((lows if bull else highs)[j], m[prev][1 if bull else 0]):
-                        swept.append(name)
-                if not swept or len(swept) == len(names):
-                    continue
-                c = bars[i][3]
-                hit = []
-                if trigger in ("first", "tcisd"):
-                    lv = tcisd_level(bars, sw, bull)
-                    if lv is not None and (c > lv if bull else c < lv):
-                        hit.append(("TCISD", lv))
-                if trigger in ("first", "mss"):
-                    lv = mss_level(bars, sw, bull)
-                    if lv is not None and (c > lv if bull else c < lv):
-                        hit.append(("MSS", lv))
-                if not hit:
-                    continue
-                kind, level = hit[0]
-                out.append({"block": key, "bull": bull, "i": i, "ts": ts[i], "kind": kind, "level": level,
-                            "stop": bars[sw][col], "sw": sw, "sw_ts": ts[sw], "block_start": ts[first],
-                            "swept": swept, "held": [x for x in names if x not in swept], "entry": c,
-                            "bars": bars, "times": ts})
-                break
-    return sorted(out, key=lambda x: x["ts"])
-
-
-def sweep_record(set_name, asset, x, sd, tf=15):
-    """a signals.csv row, or None when the entry is already beyond the stop or the target"""
-    stop, level, entry, bull = x["stop"], x["level"], x["entry"], x["bull"]
-    target = level + (stop - level) * sd
-    if not (stop < entry < target if bull else target < entry < stop):
-        return None
-    end = bar_end(x["ts"], tf)
-    side = "bull" if bull else "bear"
-    return {"id": f"{set_name}|6H|{side}|{x['block']}", "known_ms": end, "confirm_ms": end, "tf": tf, "set": set_name,
-            "asset": asset, "cycle": "6H sweep", "quarter": int(x["block"][-1]) + 1, "side": side,
-            "status": "signal", "reason": x["kind"], "late_candles": 0, "tcisd": f"{level:g}", "entry": f"{entry:g}",
-            "stop": f"{stop:g}", "target": f"{target:g}", "result": "open", "result_ms": "", "mae": "", "max_sd": ""}
-
-
-def sweep_chart_data(set_name, names, data, x, target, far):
-    """three-panel chart: per asset the line from the previous 6H high/low to the current one (swept / held)"""
-    times, bull, col = x["times"], x["bull"], 2 if x["bull"] else 1
-    start = times.index(x["block_start"])
-    prev = block_key(times[start - 1])
-    pick = min if bull else max
-    points = []
-    for d in data:
-        a = pick((t for t in d if block_key(t) == prev), key=lambda t: d[t][col])
-        b = pick((t for t in d if block_key(t) == x["block"] and t <= x["ts"]), key=lambda t: d[t][col])
-        points.append(((a, d[a][col]), (b, d[b][col])))
-    first = max(0, x["i"] - 219, min([x["i"] - 79] + [bisect.bisect_left(times, p[0][0]) - 5 for p in points]))
-    ts = times[first:x["i"] + 1]
-    m = {"bull": bull, "oc": target, "mss_level": x["level"], "terminus": x["stop"], "fvg": None,
-         "t_ts": x["sw_ts"], "entry": x["entry"], "far": far}
-    return {"kind": "mm", "ts": ts, "bars": [[d.get(t) for t in ts] for d in data], "names": names, "points": points,
-            "m": m, "tf": 15, "title": f"{set_name} · {names[0]} · {'BUY' if bull else 'SELL'} 6H sweep {x['kind']}",
-            "labels": (f"Target {SWEEP_SD:g}", x["kind"], "Stop")}
-
-
-def sweep_events(set_name, names, data, now_ms, lookback):
-    events = []
-    for x in sweep6h(names, data, now_ms):
-        if bar_end(x["ts"], 15) < now_ms - lookback * 60_000:
-            continue
-        r = sweep_record(set_name, names[0], x, SWEEP_SD)
-        if r is None:
-            continue
-        if LOG_SIGNALS:
-            RECORDS.setdefault(r["id"], r)
-        bull, i = x["bull"], x["i"]
-        far = x["level"] + (x["stop"] - x["level"]) * SWEEP_SD_FAR
-        risk = abs(x["entry"] - x["stop"])
-        text = (f"{'🟩 BUY' if bull else '🟥 SELL'} {names[0]} · 6H {'low' if bull else 'high'} sweep + 15m {x['kind']}\n"
-                f"Swept: {', '.join(x['swept'])}\nHeld: {', '.join(x['held'])}\n\n"
-                f"Entry near {x['entry']:g}\nStop {x['stop']:g}\n"
-                f"Target {SWEEP_SD:g} SD: {float(r['target']):g} (RR {abs(float(r['target']) - x['entry']) / risk:.2f})\n"
-                f"Target {SWEEP_SD_FAR:g} SD: {far:g} (RR {abs(far - x['entry']) / risk:.2f})\n\n{set_name} (paper trade)")
-        chart = sweep_chart_data(set_name, names, data, x, float(r["target"]), far) if SEND_CHART else None
-        events.append({"ts": x["ts"], "key": f"{set_name}|6H|{'bull' if bull else 'bear'}|tc|{x['block']}",
-                       "parent": None, "chart": chart, "text": text})
-    return events
-
-
 # ───────────────────────────── MAIN ─────────────────────────────
 def main():
     args = sys.argv[1:]
@@ -1706,6 +1229,8 @@ def main():
 
     now_ms = int(time.time() * 1000)
     state = load_state()
+    TWELVE_CACHE.update(state.get("twelve", {}))
+    state["twelve"] = TWELVE_CACHE
     groups = {}                                   # candle size -> cycles that use it
     for c in CYCLES:
         tf = cycle_tf(c)
@@ -1720,11 +1245,10 @@ def main():
     prices = {}                                   # (set, candle size) -> reference asset candles
     RECORDS.clear()
     alerted = {}                                  # records whose alert really went out in this run
-    groups = {15: ["Day"]}                        # the 6H sweep strategy only needs 15m candles
     errors = []
     for tf, cycles in groups.items():
         days = max(HIST_DAYS[c] for c in cycles) + 1
-        n_bars = max(400, min(int(days * 1440 / tf), 20000))   # the MMXM model looks back 200 candles
+        n_bars = min(int(days * 1440 / tf), 20000)
         for set_name in ENABLED_SETS:
             assets = SETS[set_name]
             data, ok = [], True
@@ -1740,20 +1264,13 @@ def main():
                 log(f"   {set_name} ({tf_name(tf)}) skipped (missing data)")
                 continue
             prices[(set_name, tf)] = data[0]
-            htf = None
-            if htf:
-                HTF_DATA[(set_name, tf)], src = get_candles(assets[0], htf, 210)
-                if HTF_DATA[(set_name, tf)] is None:
-                    log(f"   {set_name} {tf_name(htf)} PD array data failed: {src}")
-            new_events += sweep_events(set_name, [a["name"] for a in assets], data, now_ms, lookback)
+            new_events += detect_set(set_name, [a["name"] for a in assets], data, now_ms, lookback, tf, cycles)
 
     # unsent events only, oldest first
     fresh = sorted([e for e in new_events if e["key"] not in state["sent"]], key=lambda e: e["ts"])
     # alert only on TCISD confirmation; skip one whose SMT died on that very candle
     died = {(e["parent"], e["ts"]) for e in fresh if e["parent"]}
     fresh = [e for e in fresh if e["parent"] is None and "|tc|" in e["key"] and (e["key"], e["ts"]) not in died]
-    stages = {e["key"]: e for e in new_events if "|mm|" in e["key"] and e["key"] not in state["sent"]}
-    fresh += sorted(stages.values(), key=lambda e: e["ts"])
     log(f"events in window: {len(new_events)} | new: {len(fresh)}")
 
     if fresh:
@@ -1762,8 +1279,8 @@ def main():
         need, cache = {}, {}
         for e in fresh:
             c = e.get("chart")
-            ctf = CHART_TF.get(c["cycle"], c["tf"]) if c and c.get("kind") != "mm" else None
-            if SEND_CHART and c and c.get("kind") != "mm" and chart_needs_fetch(c):
+            ctf = CHART_TF.get(c["cycle"], c["tf"]) if c else None
+            if SEND_CHART and c and chart_needs_fetch(c):
                 age = int((now_ms - c["t_conf"]) / (ctf * 60_000)) + 1
                 k = (c["set"], ctf)
                 need[k] = max(need.get(k, 0), CHART_BARS.get(c["cycle"], 80) + age)
@@ -1774,7 +1291,7 @@ def main():
                 set_alert_entry(r, prices[(r["set"], r["tf"])], int(time.time() * 1000))
                 delay = (int(time.time() * 1000) - int(r["confirm_ms"])) / (r["tf"] * 60_000)
                 why = ("price already beyond stop/target" if r["result"] == "missed"
-                       else f"stale: confirmed {delay:.1f} candles ago" if delay > MAX_ALERT_DELAY_CANDLES else "")
+                       else f"stale: confirmed {delay:.1f} candles ago" if delay > MAX_DELAY_BY_SET.get(r["set"], MAX_ALERT_DELAY_CANDLES) else "")
                 if why:
                     log(f"   not sent {r['set']} {r['asset']} {r['cycle']} {r['side']}: {why}")
                     r.update(status="stale", reason=why, result="skipped")
@@ -1784,11 +1301,9 @@ def main():
                     continue
             text = e["text"] + f"\n\n{stamp} NY"
             png = None
-            if SEND_CHART and e.get("chart") and e["chart"].get("kind") == "mm":
-                png = render_mm_chart(e["chart"])
-            elif SEND_CHART and e.get("chart"):
-                b_, t_, tf_ = chart_view(e["chart"], cache, need)
-                png = render_chart({**e["chart"], "bars": b_, "ts": t_, "tf": tf_})
+            if SEND_CHART and e.get("chart"):
+                b_, t_, tf_, p_ = chart_view(e["chart"], cache, need)
+                png = render_chart({**e["chart"], "bars": b_, "ts": t_, "tf": tf_, "panels": p_})
             if send_alert(text, dry, png):
                 if not dry:
                     state["sent"][e["key"]] = now_ms
@@ -1820,6 +1335,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 
 
