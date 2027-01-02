@@ -1222,7 +1222,8 @@ def update_results(rows, prices, now_ms):
 
 def save_signals(rows):
     with open(CSV_FILE, "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+        # columns from another bot version (the mm_* / mmxm ones) are dropped from the file
+        w = csv.DictWriter(f, fieldnames=CSV_FIELDS, extrasaction="ignore")
         w.writeheader()
         for r in sorted(rows.values(), key=lambda r: int(r["known_ms"])):
             r["time_ny"] = datetime.fromtimestamp(int(r["known_ms"]) / 1000, tz=NY).strftime("%Y-%m-%d %H:%M")
@@ -1351,6 +1352,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 
 
